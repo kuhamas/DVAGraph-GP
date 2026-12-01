@@ -1,46 +1,3 @@
-# -*- coding: utf-8 -*-
-r"""
-create_groundnut_protocol.py
-
-Create the ONE locked, model-independent Groundnut benchmark split protocol
-that must be reused by DVAGraph-GP and all benchmark methods.
-
-Scientific design
------------------
-- Dataset: Groundnut
-- Splitting unit: individual genotype ("Line")
-- Outer evaluation: 3 repetitions x 10 shuffled folds
-- Outer seeds: 42, 2024, 2025
-- Inner validation: first fold of a deterministic shuffled 10-fold split
-  performed ONLY inside each outer-training partition
-- Inner seed: outer_seed * 1000 + outer_fold
-- No phenotype stratification
-- No pedigree/family grouping
-- The four environments are NOT pooled. They are analyzed separately by the
-  model runners, while the SAME genotype-level outer/inner assignments are
-  reused across every environment, trait, and benchmark method.
-
-This script DOES NOT train or evaluate any model. It only:
-1. validates the Groundnut genotype file;
-2. validates Line alignment for all four phenotype environment files;
-3. creates the shared outer and inner split assignments;
-4. audits the split integrity and outer-test isolation; and
-5. saves the exact locked assignments plus reproducibility fingerprints.
-
-Outputs
--------
-E:\MoDel_1\github\protocol_splits\groundnut\
-    outer_splits.csv
-    inner_splits.csv
-    fingerprints.json
-
-IMPORTANT
----------
-Generate this protocol ONCE before final benchmark runs. Every final Groundnut
-model runner should READ these exact split files and must not independently
-generate replacement folds.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -60,7 +17,7 @@ from sklearn.model_selection import KFold
 
 DATASET_NAME = "Groundnut"
 
-DATA_ROOT = Path(r"E:\MoDel_1\Model1\data")
+DATA_ROOT = Path(r"youroath\data")
 GENOTYPE_PATH = DATA_ROOT / "Groundnut_Markers.csv"
 
 ENV_CONFIGS: Dict[str, Dict[str, Any]] = {
