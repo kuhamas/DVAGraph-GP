@@ -1,41 +1,3 @@
-# -*- coding: utf-8 -*-
-r"""
-create_wheat_protocol.py
-
-Creates the ONE FINAL, locked shared protocol for every reviewer-facing
-Wheat2000 benchmark model.
-
-IMPORTANT
----------
-This script is self-contained. It does NOT train any model. It creates and
-audits the canonical split assignments that every final Wheat benchmark runner
-must read. It creates both:
-    1) repeated shuffled outer 3 x 10-fold CV assignments; and
-    2) one fixed inner-validation holdout inside each outer-training fold.
-
-All protocol outputs are saved under:
-    E:\MoDel_1\github\protocol_splits\wheat\
-
-
-Final benchmark workflow for EVERY method
------------------------------------------
-inner_train
-  -> fit required preprocessing / target scaling
-  -> train candidate epochs/checkpoints
-inner_validation
-  -> select only the epoch/checkpoint using a pre-specified rule
-outer_train (all 1,800 samples)
-  -> refit required preprocessing from scratch
-  -> refit a fresh model for the selected fixed epoch count
-outer_test (200 untouched samples)
-  -> evaluate exactly once; no outer-test label can influence any decision
-
-Run ONCE before final reviewer-facing model runs:
-    python create_wheat_protocol.py
-
-Do not rerun or overwrite this folder after final model benchmarking begins.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -54,12 +16,12 @@ from sklearn.model_selection import KFold
 # =============================================================================
 
 DATASET_NAME = "Wheat2000"
-GENOTYPE_PATH = Path(r"D:\hamas123\MyModels\Model1\data\wheat2000\genotype_markers.csv")
-PHENOTYPE_DIR = Path(r"E:\MoDel_1\Model1\data")
-RESULTS_ROOT = Path(r"D:\hamas123\MyModels\KBS_Model1\Results")
+GENOTYPE_PATH = Path(r"youroath\genotype_markers.csv")
+PHENOTYPE_DIR = Path(r"youroath\data")
+RESULTS_ROOT = Path(r"youroath\Results")
 
 # All protocol files created by this script are saved HERE.
-FINAL_PROTOCOL_DIR = Path(r"E:\MoDel_1\github\protocol_splits\wheat")
+FINAL_PROTOCOL_DIR = Path(r"E:\youroath\protocol_splits\wheat")
 
 GENOTYPE_SAMPLE_ID_COLUMN = "sample"
 PHENOTYPE_SAMPLE_ID_COLUMN: Optional[str] = None
