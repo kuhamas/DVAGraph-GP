@@ -1,1627 +1,1221 @@
-"""
-DVAGraph-GP Evaluation and Reporting
-=====================================
-
-This module evaluates outputs produced by train.py. It does not train models,
-modify predictions, alter CV partitions, or fit any preprocessing operation.
-
-Primary fold-level metrics
---------------------------
-PCC  : Pearson correlation coefficient
-R2   : coefficient of determination
-MSE  : mean squared error
-MAE  : mean absolute error
-RMSE : square root of MSE (retained to match the original runner)
-
-All metrics are calculated from the held-out y_true_original and
-y_pred_original values returned by train.py. They are therefore reported in
-the phenotype units supplied to the training pipeline.
-
-Primary reporting level
------------------------
-For repeated K-fold evaluation, the primary performance summary is the
-mean +/- sample SD of the fold-level metrics across outer folds, matching
-the original DVAGraph-GP runner.
-
-Repeated out-of-fold (OOF) predictions are also saved. Predictions for the
-same sample are averaged across CV runs only for a supplementary
-repeat-averaged OOF analysis. This supplementary analysis does not replace
-the fold-level performance summary.
-
-Expected input
---------------
-A sequence of FoldTrainingResult objects returned by:
-    train.run_cross_validation(...)
-
-Expected output
----------------
-For each dataset/method/trait:
-    fold_metrics.csv
-    summary_metrics.csv
-    summary_by_repeat.csv
-    oof_predictions.csv
-    final_repeated_oof_predictions.csv
-    repeated_oof_metrics.csv
-    metric_audit.csv
-    performance_validity_audit.csv
-    epoch_losses.csv
-    inner_validation_selection.csv
-    inner_selection_summary.csv
-    loss_summary.csv
-    graph_diagnostics/
-    figures/
-    evaluation_manifest.json
-"""
-
 from __future__ import annotations
 
+import argparse
 import json
-import logging
 import math
-import os
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import pandas as pd
-from scipy.stats import pearsonr
-from sklearn.metrics import (
-    mean_absolute_error,
-    mean_squared_error,
-    r2_score,
-)
+
+import config as project_config
 
 
-# ---------------------------------------------------------------------------
-# 1. Constants
-# ---------------------------------------------------------------------------
+FoldKey = Tuple[str, int, int, int]
+METRIC_NAMES = ("PCC", "R2", "MSE", "MAE")
 
-PRIMARY_METRICS = (
-    "orig_PCC",
-    "orig_R2",
-    "orig_MSE",
-    "orig_MAE",
-)
-
-# RMSE is retained because it was also reported by the original runner.
-ALL_METRICS = (
-    "orig_PCC",
-    "orig_R2",
-    "orig_RMSE",
-    "orig_MSE",
-    "orig_MAE",
-)
-
-PREDICTION_COLUMNS = (
+PREDICTION_REQUIRED_COLUMNS = (
     "dataset",
-    "method",
     "trait",
     "repeat",
     "cv_split_seed",
     "fold",
-    "inner_split_seed",
-    "selection_seed",
-    "refit_seed",
-    "selected_epoch",
+    "sample_index",
     "sample_id",
-    "sample_index_after_y_filter",
-    "y_true_original",
-    "y_pred_original",
-    "residual_original",
+    "y_true",
+    "y_pred",
 )
 
-DEFAULT_CONSTANT_EPS = 1e-12
+FOLD_KEY_COLUMNS = (
+    "trait",
+    "repeat",
+    "cv_split_seed",
+    "fold",
+)
+
+RESOURCE_SUMMARY_COLUMNS = (
+    "total_trainable_parameters",
+    "inference_active_parameters",
+    "total_trainable_parameters_millions",
+    "inference_active_parameters_millions",
+    "flops_per_sample",
+    "gflops_per_sample",
+    "inner_selection_training_time_seconds",
+    "outer_refit_training_time_seconds",
+    "inner_reference_graph_build_time_seconds",
+    "outer_reference_graph_build_time_seconds",
+    "total_training_time_per_outer_fold_seconds",
+    "outer_fold_wall_time_seconds",
+    "model_forward_batch1_mean_ms_per_sample",
+    "model_forward_batch1_median_ms_per_sample",
+    "model_forward_batch1_p95_ms_per_sample",
+    "end_to_end_batch1_mean_ms_per_sample",
+    "end_to_end_batch1_median_ms_per_sample",
+    "end_to_end_batch1_p95_ms_per_sample",
+    "peak_gpu_allocated_training_gb",
+    "peak_gpu_reserved_training_gb",
+    "peak_gpu_allocated_inference_gb",
+    "peak_gpu_reserved_inference_gb",
+    "peak_gpu_allocated_fold_gb",
+    "peak_gpu_reserved_fold_gb",
+    "peak_process_rss_gb",
+)
 
 
-# ---------------------------------------------------------------------------
-# 2. Logging and safe file output
-# ---------------------------------------------------------------------------
+# =============================================================================
+# 1. METRIC CALCULATION
+# =============================================================================
 
-def get_logger(logger: Optional[logging.Logger] = None) -> logging.Logger:
-    """Return the supplied logger or create a module logger."""
+def calculate_metrics(
+    y_true: Sequence[float],
+    y_pred: Sequence[float],
+    standard_deviation_epsilon: Optional[float] = None,
+) -> Dict[str, float]:
+    """
+    Calculate PCC, coefficient of determination (R2), MSE and MAE.
 
-    if logger is not None:
-        return logger
+    Calculations use float64 for numerical stability. R2 is calculated
+    independently within the supplied outer-test fold:
 
-    result = logging.getLogger("DVAGraph-GP.evaluate")
-    if not result.handlers:
-        handler = logging.StreamHandler()
-        handler.setFormatter(
-            logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
+        R2 = 1 - sum((y_true - y_pred)^2) / sum((y_true - mean(y_true))^2)
+
+    If y_true is constant (or numerically constant according to epsilon),
+    PCC and R2 are undefined and are returned as NaN. If either vector is
+    constant, PCC is undefined. MSE and MAE remain defined.
+
+    Negative R2 values are retained; they are not clipped to zero.
+    """
+    observed = np.asarray(y_true, dtype=np.float64).reshape(-1)
+    predicted = np.asarray(y_pred, dtype=np.float64).reshape(-1)
+
+    if observed.size != predicted.size:
+        raise ValueError(
+            "y_true and y_pred have different lengths: {0} and {1}."
+            .format(observed.size, predicted.size)
         )
-        result.addHandler(handler)
-    result.setLevel(logging.INFO)
+    if observed.size < 2:
+        raise ValueError("At least two test observations are required.")
+    if not np.isfinite(observed).all():
+        raise ValueError("y_true contains NaN or infinite values.")
+    if not np.isfinite(predicted).all():
+        raise ValueError("y_pred contains NaN or infinite values.")
+
+    if standard_deviation_epsilon is None:
+        standard_deviation_epsilon = float(
+            project_config.PREDICTION_STD_EPS
+        )
+    epsilon = float(standard_deviation_epsilon)
+
+    residual = observed - predicted
+    mse = float(np.mean(np.square(residual), dtype=np.float64))
+    mae = float(np.mean(np.abs(residual), dtype=np.float64))
+
+    observed_std = float(np.std(observed, ddof=0))
+    predicted_std = float(np.std(predicted, ddof=0))
+
+    if observed_std <= epsilon or predicted_std <= epsilon:
+        pcc = float("nan")
+    else:
+        pcc = float(np.corrcoef(observed, predicted)[0, 1])
+        if not math.isfinite(pcc):
+            pcc = float("nan")
+
+    total_sum_squares = float(
+        np.sum(np.square(observed - np.mean(observed)), dtype=np.float64)
+    )
+    residual_sum_squares = float(
+        np.sum(np.square(residual), dtype=np.float64)
+    )
+
+    if total_sum_squares <= epsilon * epsilon:
+        r2 = float("nan")
+    else:
+        r2 = float(1.0 - residual_sum_squares / total_sum_squares)
+
+    return {
+        "PCC": pcc,
+        "R2": r2,
+        "MSE": mse,
+        "MAE": mae,
+    }
+
+
+# =============================================================================
+# 2. RUN MANIFEST AND EXPECTED-FOLD VALIDATION
+# =============================================================================
+
+def read_json(path: Path) -> Dict[str, object]:
+    if not path.is_file():
+        raise FileNotFoundError("Required JSON file not found: {0}".format(path))
+    with path.open("r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a JSON object in {0}.".format(path.name))
+    return payload
+
+
+def _fold_key_from_row(row: pd.Series) -> FoldKey:
+    return (
+        str(row["trait"]).upper(),
+        int(row["repeat"]),
+        int(row["cv_split_seed"]),
+        int(row["fold"]),
+    )
+
+
+def _expected_fold_keys(
+    manifest: Dict[str, object],
+    selected_traits: Sequence[str],
+) -> Tuple[List[FoldKey], int, int]:
+    """
+    Construct the expected fold sequence using the run manifest.
+
+    The sequence follows train.py order:
+        trait -> repeat -> fold
+    This also supports a deliberately limited --max-folds run.
+    """
+    seeds = [int(value) for value in manifest["outer_cv_seeds"]]
+    repeats = int(manifest["outer_repetitions"])
+    folds_per_repeat = int(manifest["outer_folds_per_repetition"])
+    manifest_traits = [
+        str(value).upper()
+        for value in manifest.get("traits_requested", selected_traits)
+    ]
+
+    if len(seeds) != repeats:
+        raise ValueError(
+            "Run manifest has {0} seeds but declares {1} repetitions."
+            .format(len(seeds), repeats)
+        )
+    if repeats < 1 or folds_per_repeat < 1:
+        raise ValueError("Run manifest has invalid repeated-CV dimensions.")
+    if not set(selected_traits).issubset(set(manifest_traits)):
+        raise ValueError(
+            "Selected traits are not a subset of traits_requested in the "
+            "run manifest."
+        )
+
+    # planned_outer_folds refers to the complete training run, not to a
+    # later --traits filter applied by evaluate.py. Reconstruct the exact
+    # train.py execution order first, then filter to the requested traits.
+    full_protocol_count = (
+        len(manifest_traits) * repeats * folds_per_repeat
+    )
+    planned_count = int(
+        manifest.get("planned_outer_folds", full_protocol_count)
+    )
+
+    if planned_count < 1 or planned_count > full_protocol_count:
+        raise ValueError(
+            "planned_outer_folds={0} is inconsistent with the declared "
+            "traits and repeated-CV dimensions ({1}).".format(
+                planned_count, full_protocol_count
+            )
+        )
+
+    all_keys: List[FoldKey] = []
+    for trait in manifest_traits:
+        for repeat, seed in enumerate(seeds, start=1):
+            for fold in range(1, folds_per_repeat + 1):
+                all_keys.append((trait, repeat, seed, fold))
+
+    planned_keys = all_keys[:planned_count]
+    selected_planned_keys = [
+        key for key in planned_keys if key[0] in set(selected_traits)
+    ]
+
+    return selected_planned_keys, full_protocol_count, planned_count
+
+
+def validate_run_coverage(
+    manifest: Dict[str, object],
+    observed_keys: Set[FoldKey],
+    selected_traits: Sequence[str],
+    allow_partial: bool,
+) -> Dict[str, object]:
+    """Check manifest status and prediction coverage before reporting results."""
+    expected_keys, full_count, planned_count = _expected_fold_keys(
+        manifest,
+        selected_traits,
+    )
+
+    expected_set = set(expected_keys)
+    extra_keys = observed_keys - expected_set
+    missing_keys = expected_set - observed_keys
+
+    if extra_keys:
+        raise ValueError(
+            "Prediction files contain fold keys that were not planned in "
+            "the run manifest: {0}".format(sorted(extra_keys)[:10])
+        )
+
+    status = str(manifest.get("status", "unknown"))
+    completed_count = int(manifest.get("completed_outer_folds", 0))
+    is_full_requested_run = planned_count == full_count
+    is_complete = (
+        status == "completed"
+        and completed_count == planned_count
+        and not missing_keys
+        and is_full_requested_run
+    )
+
+    if not is_complete and not allow_partial:
+        reasons = []
+        if status != "completed":
+            reasons.append("manifest status is '{0}'".format(status))
+        if completed_count != planned_count:
+            reasons.append(
+                "manifest records {0}/{1} completed folds".format(
+                    completed_count, planned_count
+                )
+            )
+        if missing_keys:
+            reasons.append(
+                "{0} planned prediction folds are missing".format(
+                    len(missing_keys)
+                )
+            )
+        if not is_full_requested_run:
+            reasons.append(
+                "this is a limited run ({0}/{1} folds planned for the "
+                "requested traits)".format(planned_count, full_count)
+            )
+
+        raise RuntimeError(
+            "Evaluation stopped because the run is incomplete or limited: "
+            + "; ".join(reasons)
+            + ". Use --allow-partial only for an explicitly labelled "
+            "partial/smoke evaluation."
+        )
+
+    if not observed_keys:
+        raise RuntimeError("No outer-test prediction folds are available.")
+
+    return {
+        "run_status": status,
+        "is_complete_for_requested_traits": bool(is_complete),
+        "allow_partial_requested": bool(allow_partial),
+        "full_protocol_folds_for_requested_traits": int(full_count),
+        "planned_outer_folds": int(planned_count),
+        "manifest_completed_outer_folds": int(completed_count),
+        "observed_prediction_folds": int(len(observed_keys)),
+        "missing_planned_folds": int(len(missing_keys)),
+        "extra_unplanned_folds": int(len(extra_keys)),
+        "missing_fold_keys": [list(key) for key in sorted(missing_keys)],
+    }
+
+
+# =============================================================================
+# 3. OUTER-TEST PREDICTION INGESTION
+# =============================================================================
+
+def _single_value(frame: pd.DataFrame, column: str, file_name: str):
+    if column not in frame.columns:
+        raise ValueError(
+            "{0} is missing required column '{1}'.".format(
+                file_name, column
+            )
+        )
+    values = frame[column].drop_duplicates()
+    if len(values) != 1:
+        raise ValueError(
+            "{0} must contain exactly one value for '{1}'.".format(
+                file_name, column
+            )
+        )
+    return values.iloc[0]
+
+
+def load_outer_test_predictions(
+    run_dir: Path,
+    selected_traits: Sequence[str],
+) -> pd.DataFrame:
+    """
+    Load one prediction file per outer fold and calculate its four metrics.
+
+    Sample-level predictions remain in the source CSV files. This function
+    returns a fold-level table with one row per trait/repeat/seed/fold.
+    """
+    prediction_dir = run_dir / "predictions"
+    if not prediction_dir.is_dir():
+        raise FileNotFoundError(
+            "Prediction directory not found: {0}".format(prediction_dir)
+        )
+
+    files = sorted(prediction_dir.glob("outer_test_*.csv"))
+    if not files:
+        raise FileNotFoundError(
+            "No outer_test_*.csv prediction files found in {0}.".format(
+                prediction_dir
+            )
+        )
+
+    selected_trait_set = {str(value).upper() for value in selected_traits}
+    rows: List[Dict[str, object]] = []
+    seen_keys: Set[FoldKey] = set()
+
+    for path in files:
+        frame = pd.read_csv(
+            path,
+            dtype={"sample_id": "string"},
+            encoding="utf-8-sig",
+        )
+
+        missing_columns = [
+            column
+            for column in PREDICTION_REQUIRED_COLUMNS
+            if column not in frame.columns
+        ]
+        if missing_columns:
+            raise ValueError(
+                "{0} is missing required columns: {1}".format(
+                    path.name, missing_columns
+                )
+            )
+        if frame.empty:
+            raise ValueError(
+                "Prediction file is empty: {0}".format(path.name)
+            )
+
+        trait = str(_single_value(frame, "trait", path.name)).upper()
+        if trait not in selected_trait_set:
+            # A trait filter can intentionally evaluate only part of a run.
+            continue
+
+        dataset = str(_single_value(frame, "dataset", path.name))
+        repeat = int(_single_value(frame, "repeat", path.name))
+        cv_seed = int(_single_value(frame, "cv_split_seed", path.name))
+        fold = int(_single_value(frame, "fold", path.name))
+
+        key: FoldKey = (trait, repeat, cv_seed, fold)
+        if key in seen_keys:
+            raise ValueError(
+                "Duplicate prediction files found for fold key {0}."
+                .format(key)
+            )
+        seen_keys.add(key)
+
+        if frame["sample_id"].isna().any():
+            raise ValueError(
+                "{0} contains missing sample IDs.".format(path.name)
+            )
+        if frame["sample_index"].isna().any():
+            raise ValueError(
+                "{0} contains missing sample indices.".format(path.name)
+            )
+        if frame["sample_id"].duplicated().any():
+            raise ValueError(
+                "{0} contains duplicate sample IDs within an outer-test fold."
+                .format(path.name)
+            )
+        if frame["sample_index"].duplicated().any():
+            raise ValueError(
+                "{0} contains duplicate sample indices within an outer-test fold."
+                .format(path.name)
+            )
+
+        sample_indices = pd.to_numeric(
+            frame["sample_index"],
+            errors="coerce",
+        ).to_numpy(dtype=np.float64)
+        if (
+            not np.isfinite(sample_indices).all()
+            or not np.equal(sample_indices, np.floor(sample_indices)).all()
+        ):
+            raise ValueError(
+                "{0} contains invalid sample indices.".format(path.name)
+            )
+        if (
+            (sample_indices < 0).any()
+            or (sample_indices >= int(project_config.EXPECTED_N_SAMPLES)).any()
+        ):
+            raise ValueError(
+                "{0} contains sample indices outside the configured genotype "
+                "matrix row range [0, {1}).".format(
+                    path.name, project_config.EXPECTED_N_SAMPLES
+                )
+            )
+
+        y_true = pd.to_numeric(
+            frame["y_true"],
+            errors="coerce",
+        ).to_numpy(dtype=np.float64)
+        y_pred = pd.to_numeric(
+            frame["y_pred"],
+            errors="coerce",
+        ).to_numpy(dtype=np.float64)
+
+        metrics = calculate_metrics(y_true, y_pred)
+
+        row: Dict[str, object] = {
+            "dataset": dataset,
+            "trait": trait,
+            "repeat": repeat,
+            "cv_split_seed": cv_seed,
+            "fold": fold,
+            "n_test_samples": int(len(frame)),
+            "prediction_file": path.name,
+            "selected_epoch": (
+                int(_single_value(frame, "selected_epoch", path.name))
+                if "selected_epoch" in frame.columns
+                else np.nan
+            ),
+            **metrics,
+        }
+        rows.append(row)
+
+    if not rows:
+        raise RuntimeError(
+            "No prediction files matched the selected traits: {0}".format(
+                sorted(selected_trait_set)
+            )
+        )
+
+    result = pd.DataFrame(rows).sort_values(
+        ["trait", "repeat", "fold"],
+        kind="mergesort",
+    ).reset_index(drop=True)
+
+    if result.duplicated(list(FOLD_KEY_COLUMNS)).any():
+        raise ValueError("Duplicate fold keys remain after prediction loading.")
+
+    # A genotype has one source-prepared phenotype value for a given trait.
+    # Repeated outer-CV appearances of that genotype must therefore retain
+    # the same sample ID, row index and observed phenotype value.
+    identity_frames = []
+    for path in files:
+        frame = pd.read_csv(
+            path,
+            dtype={"sample_id": "string"},
+            encoding="utf-8-sig",
+        )
+        if frame.empty:
+            continue
+        trait = str(_single_value(frame, "trait", path.name)).upper()
+        if trait not in selected_trait_set:
+            continue
+        identity_frames.append(
+            pd.DataFrame(
+                {
+                    "trait": trait,
+                    "sample_id": frame["sample_id"].astype(str),
+                    "sample_index": pd.to_numeric(
+                        frame["sample_index"], errors="coerce"
+                    ),
+                    "y_true": pd.to_numeric(
+                        frame["y_true"], errors="coerce"
+                    ),
+                }
+            )
+        )
+
+    if identity_frames:
+        identities = pd.concat(identity_frames, ignore_index=True)
+        for column in ("sample_index", "y_true"):
+            distinct_counts = identities.groupby(
+                ["trait", "sample_id"],
+                dropna=False,
+            )[column].nunique(dropna=False)
+            if (distinct_counts > 1).any():
+                bad = distinct_counts[distinct_counts > 1].index.tolist()[:10]
+                raise ValueError(
+                    "Repeated outer-test appearances have inconsistent "
+                    "{0} values for the same trait/sample ID: {1}".format(
+                        column, bad
+                    )
+                )
+
+        reverse_identity_counts = identities.groupby(
+            ["trait", "sample_index"],
+            dropna=False,
+        )["sample_id"].nunique(dropna=False)
+        if (reverse_identity_counts > 1).any():
+            bad = reverse_identity_counts[
+                reverse_identity_counts > 1
+            ].index.tolist()[:10]
+            raise ValueError(
+                "A genotype row index maps to multiple sample IDs: {0}"
+                .format(bad)
+            )
+
     return result
 
 
-def ensure_directory(path: Path) -> None:
-    """Create a directory if it does not already exist."""
+# =============================================================================
+# 4. FOLD-LEVEL METRIC SUMMARY
+# =============================================================================
 
-    path.mkdir(parents=True, exist_ok=True)
-
-
-def save_csv(frame: pd.DataFrame, path: Path) -> None:
-    """Write CSV atomically to reduce the risk of partial result files."""
-
-    ensure_directory(path.parent)
-    temporary_path = path.with_suffix(path.suffix + ".tmp")
-    frame.to_csv(temporary_path, index=False)
-    os.replace(temporary_path, path)
-
-
-def save_json(payload: Mapping[str, Any], path: Path) -> None:
-    """Write a JSON file atomically, converting NumPy/Pandas values safely."""
-
-    ensure_directory(path.parent)
-
-    def convert(value: Any) -> Any:
-        if isinstance(value, (np.integer,)):
-            return int(value)
-        if isinstance(value, (np.floating,)):
-            return float(value)
-        if isinstance(value, (np.bool_,)):
-            return bool(value)
-        if isinstance(value, (Path,)):
-            return str(value)
-        if isinstance(value, (np.ndarray,)):
-            return value.tolist()
-        if pd.isna(value) if np.isscalar(value) else False:
-            return None
-        raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable.")
-
-    temporary_path = path.with_suffix(path.suffix + ".tmp")
-    with temporary_path.open("w", encoding="utf-8") as handle:
-        json.dump(
-            dict(payload),
-            handle,
-            indent=2,
-            ensure_ascii=False,
-            default=convert,
-            allow_nan=False,
-        )
-    os.replace(temporary_path, path)
-
-
-# ---------------------------------------------------------------------------
-# 3. Metric calculation: consistent with the original runner
-# ---------------------------------------------------------------------------
-
-def safe_corr(
-    y_true: np.ndarray,
-    y_pred: np.ndarray,
-    *,
-    constant_epsilon: float = DEFAULT_CONSTANT_EPS,
-) -> float:
-    """
-    Calculate Pearson's r safely.
-
-    As in the original runner, PCC is undefined when fewer than three pairs
-    are available or either vector is effectively constant.
-    """
-
-    truth = np.asarray(y_true, dtype=np.float64).reshape(-1)
-    prediction = np.asarray(y_pred, dtype=np.float64).reshape(-1)
-
-    if truth.shape != prediction.shape:
-        raise ValueError("y_true and y_pred must have identical shapes.")
-
-    if truth.size < 3:
-        return float("nan")
-
-    if (
-        np.std(truth) < constant_epsilon
-        or np.std(prediction) < constant_epsilon
-    ):
-        return float("nan")
-
-    return float(pearsonr(truth, prediction)[0])
-
-
-def compute_metrics(
-    y_true: np.ndarray,
-    y_pred: np.ndarray,
-    prefix: str = "orig_",
-    *,
-    constant_epsilon: float = DEFAULT_CONSTANT_EPS,
-) -> Dict[str, Any]:
-    """
-    Calculate PCC, R2, RMSE, MSE, and MAE.
-
-    Unlike a permissive metric function, this implementation does not silently
-    drop missing or infinite predictions. Such values indicate a failed model
-    evaluation and must be investigated rather than hidden.
-    """
-
-    truth = np.asarray(y_true, dtype=np.float64).reshape(-1)
-    prediction = np.asarray(y_pred, dtype=np.float64).reshape(-1)
-
-    if truth.shape != prediction.shape:
-        raise ValueError(
-            f"Metric input shape mismatch: {truth.shape} vs {prediction.shape}."
-        )
-
-    if truth.size == 0:
-        raise ValueError("Cannot calculate metrics for an empty test partition.")
-
-    if not np.isfinite(truth).all():
-        raise ValueError("y_true contains NaN or infinite values.")
-
-    if not np.isfinite(prediction).all():
-        raise ValueError("y_pred contains NaN or infinite values.")
-
-    if truth.size < 2:
-        r2 = float("nan")
-        mse = float("nan")
-        mae = float("nan")
-        rmse = float("nan")
-    else:
-        mse = float(mean_squared_error(truth, prediction))
-        mae = float(mean_absolute_error(truth, prediction))
-        rmse = float(math.sqrt(mse))
-        # Matches sklearn's default behavior in the original runner.
-        r2 = float(r2_score(truth, prediction))
-
-    pcc = safe_corr(
-        truth,
-        prediction,
-        constant_epsilon=constant_epsilon,
+def _mean_sd(values: pd.Series) -> Tuple[float, float, int]:
+    numeric = pd.to_numeric(values, errors="coerce").to_numpy(
+        dtype=np.float64
     )
+    numeric = numeric[np.isfinite(numeric)]
+    n = int(numeric.size)
 
-    return {
-        prefix + "PCC": pcc,
-        prefix + "R2": r2,
-        prefix + "RMSE": rmse,
-        prefix + "MSE": mse,
-        prefix + "MAE": mae,
-        prefix + "MAE2_le_MSE": bool(
-            np.isfinite(mse)
-            and np.isfinite(mae)
-            and mae ** 2 <= mse + 1e-10
-        ),
-    }
-
-
-def calibration_diagnostics(
-    y_true: np.ndarray,
-    y_pred: np.ndarray,
-    prefix: str = "orig_",
-    *,
-    constant_epsilon: float = DEFAULT_CONSTANT_EPS,
-) -> Dict[str, float]:
-    """
-    Provide descriptive calibration diagnostics.
-
-    Slope/intercept describe prediction as a linear function of observed values.
-    They are supplementary diagnostics, not additional primary performance
-    metrics and are not used to select models.
-    """
-
-    truth = np.asarray(y_true, dtype=np.float64).reshape(-1)
-    prediction = np.asarray(y_pred, dtype=np.float64).reshape(-1)
-
-    if truth.shape != prediction.shape:
-        raise ValueError("Calibration input shapes do not match.")
-
-    if truth.size == 0:
-        raise ValueError("Calibration diagnostics require at least one pair.")
-
-    observed_mean = float(np.mean(truth))
-    predicted_mean = float(np.mean(prediction))
-    observed_sd = float(np.std(truth, ddof=1)) if truth.size > 1 else float("nan")
-    predicted_sd = (
-        float(np.std(prediction, ddof=1)) if prediction.size > 1 else float("nan")
+    if n == 0:
+        return float("nan"), float("nan"), 0
+    mean = float(np.mean(numeric))
+    sd = (
+        float(np.std(numeric, ddof=1))
+        if n >= 2
+        else float("nan")
     )
-
-    if np.isfinite(observed_sd) and observed_sd >= constant_epsilon:
-        slope = float(
-            np.sum((truth - observed_mean) * (prediction - predicted_mean))
-            / np.sum((truth - observed_mean) ** 2)
-        )
-        intercept = float(predicted_mean - slope * observed_mean)
-    else:
-        slope = float("nan")
-        intercept = float("nan")
-
-    if (
-        np.isfinite(observed_sd)
-        and observed_sd >= constant_epsilon
-        and np.isfinite(predicted_sd)
-    ):
-        sd_ratio = float(predicted_sd / observed_sd)
-    else:
-        sd_ratio = float("nan")
-
-    return {
-        prefix + "observed_mean": observed_mean,
-        prefix + "predicted_mean": predicted_mean,
-        prefix + "observed_sd": observed_sd,
-        prefix + "predicted_sd": predicted_sd,
-        prefix + "prediction_sd_ratio": sd_ratio,
-        prefix + "mean_bias_pred_minus_obs": float(
-            predicted_mean - observed_mean
-        ),
-        prefix + "calibration_slope_pred_on_obs": slope,
-        prefix + "calibration_intercept": intercept,
-    }
+    return mean, sd, n
 
 
-# ---------------------------------------------------------------------------
-# 4. Summary tables
-# ---------------------------------------------------------------------------
-
-def mean_sd_table(
-    frame: pd.DataFrame,
-    group_columns: Sequence[str],
-    metric_columns: Sequence[str],
-) -> pd.DataFrame:
+def summarize_predictive_metrics(
+    fold_metrics: pd.DataFrame,
+    selected_traits: Sequence[str],
+    expected_folds_per_trait: int,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
-    Produce long-format mean/SD/median/min/max summaries.
+    Produce numeric wide, long, and publication-ready mean +/- SD tables.
 
-    This matches the original runner's summary_metrics.csv organization.
-    SD uses ddof=1 (sample standard deviation).
+    The SD is the sample SD (ddof=1) across fold-level metric values.
+    Undefined fold metrics are excluded from that metric's mean/SD, while
+    n_valid is reported explicitly.
     """
+    wide_rows: List[Dict[str, object]] = []
+    long_rows: List[Dict[str, object]] = []
+    publication_rows: List[Dict[str, object]] = []
 
-    missing_groups = [c for c in group_columns if c not in frame.columns]
-    if missing_groups:
-        raise KeyError(f"Missing summary grouping columns: {missing_groups}")
-
-    missing_metrics = [c for c in metric_columns if c not in frame.columns]
-    if missing_metrics:
-        raise KeyError(f"Missing summary metric columns: {missing_metrics}")
-
-    rows: List[Dict[str, Any]] = []
-
-    grouped = frame.groupby(
-        list(group_columns),
-        dropna=False,
-        sort=True,
-    )
-
-    for key, subset in grouped:
-        if not isinstance(key, tuple):
-            key = (key,)
-
-        fixed = dict(zip(group_columns, key))
-
-        for metric in metric_columns:
-            values = pd.to_numeric(
-                subset[metric],
-                errors="coerce",
-            ).dropna().to_numpy(dtype=np.float64)
-
-            mean = float(np.mean(values)) if values.size else float("nan")
-            sd = (
-                float(np.std(values, ddof=1))
-                if values.size > 1
+    for trait in selected_traits:
+        subset = fold_metrics.loc[fold_metrics["trait"] == trait]
+        wide: Dict[str, object] = {
+            "trait": trait,
+            "n_folds": int(len(subset)),
+            "expected_folds_per_trait": int(expected_folds_per_trait),
+            "coverage_fraction": (
+                float(len(subset) / expected_folds_per_trait)
+                if expected_folds_per_trait
                 else float("nan")
+            ),
+        }
+        publication: Dict[str, object] = {
+            "trait": trait,
+            "n_folds": int(len(subset)),
+            "expected_folds_per_trait": int(expected_folds_per_trait),
+        }
+
+        for metric in METRIC_NAMES:
+            mean, sd, n_valid = _mean_sd(subset[metric])
+            wide[metric + "_mean"] = mean
+            wide[metric + "_sd"] = sd
+            wide[metric + "_n_valid"] = n_valid
+
+            long_rows.append(
+                {
+                    "trait": trait,
+                    "metric": metric,
+                    "n_folds": int(len(subset)),
+                    "n_valid": n_valid,
+                    "mean": mean,
+                    "sample_sd": sd,
+                    "expected_folds_per_trait": int(
+                        expected_folds_per_trait
+                    ),
+                }
             )
 
-            rows.append({
-                **fixed,
-                "metric": metric,
-                "mean": mean,
-                "sd": sd,
-                "median": (
-                    float(np.median(values)) if values.size else float("nan")
-                ),
-                "minimum": (
-                    float(np.min(values)) if values.size else float("nan")
-                ),
-                "maximum": (
-                    float(np.max(values)) if values.size else float("nan")
-                ),
-                "n_valid": int(values.size),
-                "formatted": (
-                    f"{mean:.4f} ± {sd:.4f}"
-                    if values.size > 1
-                    else (f"{mean:.4f}" if values.size == 1 else "NA")
-                ),
-            })
+            if n_valid == 0:
+                publication[metric + "_mean_sd"] = "NA"
+            elif n_valid == 1 or not math.isfinite(sd):
+                publication[metric + "_mean_sd"] = "{0:.6f} ± NA".format(
+                    mean
+                )
+            else:
+                publication[metric + "_mean_sd"] = (
+                    "{0:.6f} ± {1:.6f}".format(mean, sd)
+                )
+
+        wide_rows.append(wide)
+        publication_rows.append(publication)
+
+    return (
+        pd.DataFrame(wide_rows),
+        pd.DataFrame(long_rows),
+        pd.DataFrame(publication_rows),
+    )
+
+
+# =============================================================================
+# 5. COMPUTATIONAL-EFFICIENCY RECORDS AND SUMMARY
+# =============================================================================
+
+def load_resource_records(
+    run_dir: Path,
+    selected_traits: Sequence[str],
+) -> pd.DataFrame:
+    resource_path = (
+        run_dir
+        / "computational_efficiency"
+        / "fold_resources.csv"
+    )
+    if not resource_path.is_file():
+        raise FileNotFoundError(
+            "Computational resource records not found: {0}".format(
+                resource_path
+            )
+        )
+
+    resources = pd.read_csv(
+        resource_path,
+        encoding="utf-8-sig",
+    )
+
+    required = list(FOLD_KEY_COLUMNS)
+    missing = [column for column in required if column not in resources]
+    if missing:
+        raise ValueError(
+            "fold_resources.csv is missing key columns: {0}".format(missing)
+        )
+
+    resources["trait"] = resources["trait"].astype(str).str.upper()
+    resources = resources.loc[
+        resources["trait"].isin(
+            {str(value).upper() for value in selected_traits}
+        )
+    ].copy()
+
+    for column in ("repeat", "cv_split_seed", "fold"):
+        resources[column] = pd.to_numeric(
+            resources[column],
+            errors="raise",
+        ).astype(int)
+
+    if resources.duplicated(list(FOLD_KEY_COLUMNS)).any():
+        duplicates = resources.loc[
+            resources.duplicated(list(FOLD_KEY_COLUMNS), keep=False),
+            list(FOLD_KEY_COLUMNS),
+        ]
+        raise ValueError(
+            "Duplicate computational records found for fold keys: {0}"
+            .format(duplicates.to_dict("records")[:10])
+        )
+
+    return resources.sort_values(
+        ["trait", "repeat", "fold"],
+        kind="mergesort",
+    ).reset_index(drop=True)
+
+
+def merge_metrics_and_resources(
+    fold_metrics: pd.DataFrame,
+    resources: pd.DataFrame,
+) -> Tuple[pd.DataFrame, Dict[str, object]]:
+    """Join performance and resource records using the exact outer-fold key."""
+    metric_keys = set(
+        tuple(row)
+        for row in fold_metrics[list(FOLD_KEY_COLUMNS)].itertuples(
+            index=False, name=None
+        )
+    )
+    resource_keys = set(
+        tuple(row)
+        for row in resources[list(FOLD_KEY_COLUMNS)].itertuples(
+            index=False, name=None
+        )
+    )
+
+    missing_resources = metric_keys - resource_keys
+    resource_without_prediction = resource_keys - metric_keys
+
+    resource_columns = [
+        column for column in resources.columns
+        if column not in ("dataset", "method")
+        and column not in FOLD_KEY_COLUMNS
+    ]
+
+    merged = fold_metrics.merge(
+        resources[list(FOLD_KEY_COLUMNS) + resource_columns],
+        on=list(FOLD_KEY_COLUMNS),
+        how="left",
+        validate="one_to_one",
+    )
+
+    return merged, {
+        "prediction_folds_without_resource_records": int(
+            len(missing_resources)
+        ),
+        "resource_records_without_prediction_folds": int(
+            len(resource_without_prediction)
+        ),
+        "missing_resource_fold_keys": [
+            list(key) for key in sorted(missing_resources)
+        ],
+    }
+
+
+def summarize_computational_efficiency(
+    merged: pd.DataFrame,
+    selected_traits: Sequence[str],
+) -> pd.DataFrame:
+    """
+    Summarize per-fold resources by trait.
+
+    Architecture counts and FLOPs should be invariant across folds. They are
+    reported as the first observed value plus the number of unique values;
+    time, latency and memory are reported as mean and sample SD.
+    """
+    static_columns = (
+        "total_trainable_parameters",
+        "inference_active_parameters",
+        "total_trainable_parameters_millions",
+        "inference_active_parameters_millions",
+        "flops_per_sample",
+        "gflops_per_sample",
+    )
+
+    rows: List[Dict[str, object]] = []
+
+    for trait in selected_traits:
+        subset = merged.loc[merged["trait"] == trait].copy()
+        row: Dict[str, object] = {
+            "trait": trait,
+            "n_resource_folds": int(
+                subset["total_training_time_per_outer_fold_seconds"].notna().sum()
+                if "total_training_time_per_outer_fold_seconds" in subset
+                else 0
+            ),
+        }
+
+        for column in static_columns:
+            if column not in subset.columns:
+                row[column] = np.nan
+                row[column + "_n_unique"] = 0
+                continue
+
+            values = pd.to_numeric(
+                subset[column],
+                errors="coerce",
+            ).dropna()
+            unique_values = values.drop_duplicates()
+
+            if len(unique_values) > 1:
+                raise ValueError(
+                    "The architecture-level measurement '{0}' varies across "
+                    "outer folds for trait {1}: {2}. Parameter counts and "
+                    "analytical FLOPs should be invariant for a fixed model."
+                    .format(column, trait, unique_values.tolist()[:10])
+                )
+
+            row[column] = (
+                float(unique_values.iloc[0])
+                if len(unique_values) == 1
+                else np.nan
+            )
+            row[column + "_n_unique"] = int(len(unique_values))
+
+        dynamic_columns = [
+            column for column in RESOURCE_SUMMARY_COLUMNS
+            if column not in static_columns
+        ]
+
+        for column in dynamic_columns:
+            if column not in subset.columns:
+                row[column + "_mean"] = np.nan
+                row[column + "_sd"] = np.nan
+                row[column + "_n_valid"] = 0
+                continue
+
+            mean, sd, n_valid = _mean_sd(subset[column])
+            row[column + "_mean"] = mean
+            row[column + "_sd"] = sd
+            row[column + "_n_valid"] = n_valid
+
+        # Keep the model-reference comparison visible in the evaluation output.
+        for column in (
+            "reference_manuscript_parameters_millions",
+            "difference_from_reference_millions",
+            "difference_from_reference_percent",
+            "parameter_count_reconciliation_required",
+        ):
+            if column in subset.columns:
+                values = subset[column].dropna().drop_duplicates()
+                row[column] = (
+                    values.iloc[0] if len(values) else np.nan
+                )
+
+        rows.append(row)
 
     return pd.DataFrame(rows)
 
 
-# ---------------------------------------------------------------------------
-# 5. Convert train.py results into a consistent prediction table
-# ---------------------------------------------------------------------------
+# =============================================================================
+# 6. OUTPUT HELPERS
+# =============================================================================
 
-def _result_value(result: Any, name: str, default: Any = None) -> Any:
-    """Read an attribute from a result object with a safe default."""
+def write_json(path: Path, payload: Dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    with temporary_path.open("w", encoding="utf-8") as handle:
+        json.dump(
+            payload,
+            handle,
+            indent=2,
+            ensure_ascii=False,
+            default=str,
+            allow_nan=False,
+        )
+        handle.write("\n")
+    temporary_path.replace(path)
 
-    return getattr(result, name, default)
 
-
-def _prediction_frame_from_result(result: Any) -> pd.DataFrame:
-    """Build a standardized prediction frame from one FoldTrainingResult."""
-
-    required = (
-        "dataset",
-        "method",
-        "trait",
-        "repeat",
-        "cv_seed",
-        "fold",
-        "inner_split_seed",
-        "selection_seed",
-        "refit_seed",
-        "selected_epoch",
-        "test_indices",
-        "test_sample_ids",
-        "y_true_original",
-        "y_pred_original",
+def write_csv(frame: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_csv(
+        path,
+        index=False,
+        encoding="utf-8-sig",
+        na_rep="",
     )
 
-    missing = [
-        name for name in required
-        if not hasattr(result, name)
+
+# =============================================================================
+# 7. COMPLETE EVALUATION WORKFLOW
+# =============================================================================
+
+def evaluate_run(
+    run_dir: Path,
+    allow_partial: bool = False,
+    traits: Optional[Sequence[str]] = None,
+) -> Dict[str, object]:
+    """
+    Evaluate an existing train.py run and write all derived evaluation tables.
+
+    No model training or data preprocessing is performed.
+    """
+    run_dir = Path(run_dir).expanduser().resolve()
+    if not run_dir.is_dir():
+        raise FileNotFoundError(
+            "Run directory does not exist: {0}".format(run_dir)
+        )
+
+    manifest_path = run_dir / "run_manifest.json"
+    manifest = read_json(manifest_path)
+
+    manifest_traits = [
+        str(value).upper()
+        for value in manifest.get(
+            "traits_requested",
+            project_config.TRAITS_TO_RUN,
+        )
     ]
-    if missing:
-        raise TypeError(
-            "A fold result is incompatible with evaluate.py. Missing fields: "
-            + ", ".join(missing)
-        )
+    selected_traits = (
+        manifest_traits
+        if traits is None
+        else [str(value).upper() for value in traits]
+    )
 
-    indices = np.asarray(result.test_indices, dtype=np.int64).reshape(-1)
-    sample_ids = np.asarray(result.test_sample_ids).astype(str).reshape(-1)
-    truth = np.asarray(result.y_true_original, dtype=np.float64).reshape(-1)
-    prediction = np.asarray(result.y_pred_original, dtype=np.float64).reshape(-1)
-
-    lengths = {
-        len(indices),
-        len(sample_ids),
-        len(truth),
-        len(prediction),
-    }
-    if len(lengths) != 1:
+    if not selected_traits:
+        raise ValueError("No traits were selected for evaluation.")
+    if len(set(selected_traits)) != len(selected_traits):
+        raise ValueError("The selected trait list contains duplicates.")
+    if not set(selected_traits).issubset(set(manifest_traits)):
         raise ValueError(
-            "Fold result has inconsistent lengths for test indices, sample IDs, "
-            "observations, and predictions."
+            "Requested traits must be a subset of run-manifest traits. "
+            "Manifest traits: {0}".format(manifest_traits)
         )
 
-    if len(indices) == 0:
-        raise ValueError("Fold result contains no held-out predictions.")
-
-    if np.unique(indices).size != indices.size:
+    # Load predictions and check their fold keys.
+    fold_metrics = load_outer_test_predictions(
+        run_dir=run_dir,
+        selected_traits=selected_traits,
+    )
+    manifest_dataset = str(
+        manifest.get("dataset", project_config.DATASET_NAME)
+    )
+    observed_datasets = set(fold_metrics["dataset"].astype(str).unique())
+    if observed_datasets != {manifest_dataset}:
         raise ValueError(
-            f"Duplicate test indices in repeat={result.repeat}, fold={result.fold}."
+            "Prediction dataset values {0} do not match run-manifest "
+            "dataset '{1}'.".format(sorted(observed_datasets), manifest_dataset)
         )
 
-    if not np.isfinite(truth).all() or not np.isfinite(prediction).all():
-        raise FloatingPointError(
-            f"Non-finite held-out values in trait={result.trait}, "
-            f"repeat={result.repeat}, fold={result.fold}."
+    observed_keys = set(
+        tuple(row)
+        for row in fold_metrics[list(FOLD_KEY_COLUMNS)].itertuples(
+            index=False, name=None
         )
-
-    frame = pd.DataFrame({
-        "dataset": str(result.dataset),
-        "method": str(result.method),
-        "trait": str(result.trait),
-        "repeat": int(result.repeat),
-        "cv_split_seed": int(result.cv_seed),
-        "fold": int(result.fold),
-        "inner_split_seed": int(result.inner_split_seed),
-        "selection_seed": int(result.selection_seed),
-        "refit_seed": int(result.refit_seed),
-        "selected_epoch": int(result.selected_epoch),
-        "sample_id": sample_ids,
-        "sample_index_after_y_filter": indices,
-        "y_true_original": truth,
-        "y_pred_original": prediction,
-        "residual_original": truth - prediction,
-    })
-
-    return frame.loc[:, PREDICTION_COLUMNS]
-
-
-def _validate_prediction_identity(predictions: pd.DataFrame) -> None:
-    """Ensure sample IDs and row indices define a one-to-one identity mapping."""
-
-    index_to_ids = predictions.groupby(
-        "sample_index_after_y_filter"
-    )["sample_id"].nunique()
-
-    ids_to_indices = predictions.groupby(
-        "sample_id"
-    )["sample_index_after_y_filter"].nunique()
-
-    if (index_to_ids > 1).any():
-        raise RuntimeError(
-            "A sample index maps to multiple sample IDs across fold results."
-        )
-
-    if (ids_to_indices > 1).any():
-        raise RuntimeError(
-            "A sample ID maps to multiple sample indices across fold results."
-        )
-
-
-def _validate_truth_consistency(
-    predictions: pd.DataFrame,
-    *,
-    tolerance: float = 1e-10,
-) -> None:
-    """The same sample must have the same observed phenotype across repeats."""
-
-    truth_range = predictions.groupby(
-        ["sample_id", "sample_index_after_y_filter"]
-    )["y_true_original"].agg(lambda values: float(values.max() - values.min()))
-
-    if (truth_range > tolerance).any():
-        bad = truth_range[truth_range > tolerance].head(10)
-        raise RuntimeError(
-            "Observed phenotype values differ for the same sample across CV runs. "
-            f"Examples:\n{bad.to_string()}"
-        )
-
-
-# ---------------------------------------------------------------------------
-# 6. Fold-level metrics and audit
-# ---------------------------------------------------------------------------
-
-def build_fold_metrics(
-    fold_results: Sequence[Any],
-    prediction_frames: Mapping[Tuple[str, str, str, int, int, int], pd.DataFrame],
-    *,
-    constant_epsilon: float = DEFAULT_CONSTANT_EPS,
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Calculate fold-level metrics and one audit record per fold."""
-
-    metric_rows: List[Dict[str, Any]] = []
-    audit_rows: List[Dict[str, Any]] = []
-
-    for result in fold_results:
-        key = (
-            str(result.dataset),
-            str(result.method),
-            str(result.trait),
-            int(result.repeat),
-            int(result.cv_seed),
-            int(result.fold),
-        )
-        pred = prediction_frames[key]
-
-        truth = pred["y_true_original"].to_numpy(dtype=np.float64)
-        prediction = pred["y_pred_original"].to_numpy(dtype=np.float64)
-
-        metrics = compute_metrics(
-            truth,
-            prediction,
-            prefix="orig_",
-            constant_epsilon=constant_epsilon,
-        )
-        calibration = calibration_diagnostics(
-            truth,
-            prediction,
-            prefix="orig_",
-            constant_epsilon=constant_epsilon,
-        )
-
-        prediction_sd = (
-            float(np.std(prediction, ddof=1))
-            if prediction.size > 1
-            else 0.0
-        )
-        predictions_constant = bool(
-            not np.isfinite(prediction_sd)
-            or prediction_sd < constant_epsilon
-        )
-
-        partition_audit = _result_value(
-            result,
-            "partition_audit",
-            {},
-        )
-        if partition_audit is None:
-            partition_audit = {}
-
-        partition_audit_pass = (
-            bool(all(bool(v) for v in partition_audit.values()))
-            if partition_audit
-            else False
-        )
-
-        expected_n = len(np.asarray(result.test_indices).reshape(-1))
-        predictions_present = bool(
-            len(prediction) == expected_n
-            and np.isfinite(prediction).all()
-            and np.isfinite(truth).all()
-        )
-
-        row = {
-            "dataset": str(result.dataset),
-            "trait": str(result.trait),
-            "method": str(result.method),
-            "repeat": int(result.repeat),
-            "cv_split_seed": int(result.cv_seed),
-            "fold": int(result.fold),
-            "inner_split_seed": int(result.inner_split_seed),
-            "selection_seed": int(result.selection_seed),
-            "refit_seed": int(result.refit_seed),
-            "selected_epoch": int(result.selected_epoch),
-            "inner_epochs_completed": int(result.inner_epochs_completed),
-            "inner_validation_selected_MAE_original": float(
-                result.best_inner_validation_mae_original
-            ),
-            "inner_validation_selected_MSE_original": float(
-                result.best_inner_validation_mse_original
-            ),
-            "n_test": int(len(prediction)),
-            "trainable_parameters": int(result.trainable_parameters),
-            "prediction_unique_count": int(np.unique(prediction).size),
-            "predictions_effectively_constant": predictions_constant,
-            "orig_pcc_is_finite": bool(np.isfinite(metrics["orig_PCC"])),
-            "metrics_calculated_on_original_scale": True,
-            "all_test_predictions_present": predictions_present,
-            "partition_audit_pass": partition_audit_pass,
-            **metrics,
-            **calibration,
-        }
-        metric_rows.append(row)
-
-        audit = {
-            "dataset": str(result.dataset),
-            "trait": str(result.trait),
-            "method": str(result.method),
-            "repeat": int(result.repeat),
-            "cv_split_seed": int(result.cv_seed),
-            "fold": int(result.fold),
-            "no_duplicate_test_indices_within_fold": bool(
-                pred["sample_index_after_y_filter"].is_unique
-            ),
-            "all_test_predictions_present": predictions_present,
-            "metrics_calculated_on_original_scale": True,
-            "orig_PCC_is_finite": bool(np.isfinite(metrics["orig_PCC"])),
-            "prediction_nonconstant": not predictions_constant,
-            "orig_MAE2_le_MSE": bool(metrics["orig_MAE2_le_MSE"]),
-            "partition_audit_pass": partition_audit_pass,
-            "selected_epoch_valid": bool(
-                int(result.selected_epoch) >= 1
-                and int(result.inner_epochs_completed) >= int(result.selected_epoch)
-            ),
-        }
-        audit["pass"] = bool(
-            audit["no_duplicate_test_indices_within_fold"]
-            and audit["all_test_predictions_present"]
-            and audit["metrics_calculated_on_original_scale"]
-            and audit["orig_PCC_is_finite"]
-            and audit["prediction_nonconstant"]
-            and audit["orig_MAE2_le_MSE"]
-            and audit["partition_audit_pass"]
-            and audit["selected_epoch_valid"]
-        )
-        audit_rows.append(audit)
-
-    fold_metrics = pd.DataFrame(metric_rows).sort_values(
-        ["dataset", "trait", "method", "repeat", "cv_split_seed", "fold"]
-    ).reset_index(drop=True)
-
-    metric_audit = pd.DataFrame(audit_rows).sort_values(
-        ["dataset", "trait", "method", "repeat", "cv_split_seed", "fold"]
-    ).reset_index(drop=True)
-
-    return fold_metrics, metric_audit
-
-
-# ---------------------------------------------------------------------------
-# 7. Repeated out-of-fold predictions
-# ---------------------------------------------------------------------------
-
-def build_repeated_oof_predictions(
-    predictions: pd.DataFrame,
-    *,
-    require_complete_repeated_oof: bool,
-    expected_folds_per_repeat: Optional[int],
-) -> pd.DataFrame:
-    """
-    Average each sample's held-out predictions across repeated CV runs.
-
-    A CV run is identified by (repeat, cv_split_seed), not by fold number.
-    For repeated K-fold, every sample must appear exactly once in each run.
-    """
-
-    frame = predictions.copy()
-    frame["cv_run_id"] = (
-        frame["repeat"].astype(str)
-        + "::"
-        + frame["cv_split_seed"].astype(str)
     )
 
-    _validate_prediction_identity(frame)
-    _validate_truth_consistency(frame)
-
-    run_keys = (
-        frame[["repeat", "cv_split_seed", "cv_run_id"]]
-        .drop_duplicates()
-        .sort_values(["repeat", "cv_split_seed"])
+    coverage = validate_run_coverage(
+        manifest=manifest,
+        observed_keys=observed_keys,
+        selected_traits=selected_traits,
+        allow_partial=allow_partial,
     )
 
-    if expected_folds_per_repeat is not None:
-        observed_fold_counts = (
-            frame.drop_duplicates(
-                ["repeat", "cv_split_seed", "fold"]
-            )
-            .groupby(["repeat", "cv_split_seed"])
-            .size()
-        )
-        wrong = observed_fold_counts[
-            observed_fold_counts != int(expected_folds_per_repeat)
-        ]
-        if not wrong.empty:
-            raise RuntimeError(
-                "Observed fold count differs from the configured protocol: "
-                f"{wrong.to_dict()}"
-            )
-
-    if require_complete_repeated_oof:
-        all_sample_indices = set(
-            frame["sample_index_after_y_filter"].astype(int).unique().tolist()
-        )
-
-        for run_id in run_keys["cv_run_id"]:
-            run = frame.loc[frame["cv_run_id"] == run_id]
-            counts = run.groupby(
-                "sample_index_after_y_filter"
-            ).size()
-
-            if (counts != 1).any():
-                raise RuntimeError(
-                    f"Each sample must appear exactly once in repeated K-fold "
-                    f"run {run_id}; duplicate/missing appearances detected."
-                )
-
-            run_sample_indices = set(
-                run["sample_index_after_y_filter"].astype(int).tolist()
-            )
-            if run_sample_indices != all_sample_indices:
-                raise RuntimeError(
-                    f"Run {run_id} does not cover the same complete sample set "
-                    "as the other CV runs."
-                )
-
-    final_oof = frame.groupby(
-        ["sample_id", "sample_index_after_y_filter"],
-        as_index=False,
-        sort=True,
-    ).agg(
-        y_true_original=("y_true_original", "first"),
-        y_pred_original_mean_across_repeats=(
-            "y_pred_original",
-            "mean",
-        ),
-        y_pred_original_sd_across_repeats=(
-            "y_pred_original",
-            "std",
-        ),
-        n_predictions=("y_pred_original", "size"),
-        n_cv_runs=("cv_run_id", "nunique"),
-    )
-
-    final_oof["n_repeats"] = final_oof["n_cv_runs"]
-    final_oof["residual_original"] = (
-        final_oof["y_true_original"]
-        - final_oof["y_pred_original_mean_across_repeats"]
-    )
-
-    return final_oof.sort_values(
-        "sample_index_after_y_filter"
-    ).reset_index(drop=True)
-
-
-# ---------------------------------------------------------------------------
-# 8. Graph diagnostics
-# ---------------------------------------------------------------------------
-
-def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
-    """Cosine similarity between flattened graph vectors."""
-
-    av = np.asarray(a, dtype=np.float64).reshape(-1)
-    bv = np.asarray(b, dtype=np.float64).reshape(-1)
-
-    denominator = float(np.linalg.norm(av) * np.linalg.norm(bv))
-    if denominator <= 1e-15:
-        return float("nan")
-
-    return float(np.dot(av, bv) / denominator)
-
-
-def save_graph_diagnostics(
-    fold_results: Sequence[Any],
-    trait_dir: Path,
-    *,
-    make_figure: bool = True,
-) -> Dict[str, Any]:
-    """
-    Save final fold adjacency matrices and across-fold graph stability.
-
-    The matrices are the final frozen graphs returned by train.py, each
-    constructed from the corresponding outer-training partition only.
-    """
-
-    graph_items: List[Tuple[Any, np.ndarray]] = []
-
-    for result in fold_results:
-        adjacency = _result_value(result, "final_adjacency", None)
-        if adjacency is None:
-            continue
-
-        matrix = np.asarray(adjacency, dtype=np.float64)
-
-        if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
-            raise ValueError(
-                f"Invalid adjacency shape in repeat={result.repeat}, "
-                f"fold={result.fold}: {matrix.shape}."
-            )
-        if not np.isfinite(matrix).all():
-            raise FloatingPointError("Adjacency matrix contains non-finite values.")
-        if not np.allclose(matrix, matrix.T, atol=1e-6):
-            raise ValueError("Final adjacency matrix is not symmetric.")
-
-        graph_items.append((result, matrix))
-
-    if not graph_items:
-        return {
-            "graphs_saved": 0,
-            "graph_diagnostics_available": False,
-        }
-
-    shapes = {matrix.shape for _, matrix in graph_items}
-    if len(shapes) != 1:
+    # Validate the expected test sample count in every fold.
+    expected_test_n = int(project_config.EXPECTED_OUTER_TEST_N)
+    wrong_test_sizes = fold_metrics.loc[
+        fold_metrics["n_test_samples"] != expected_test_n
+    ]
+    if not wrong_test_sizes.empty:
+        details = wrong_test_sizes[
+            list(FOLD_KEY_COLUMNS) + ["n_test_samples"]
+        ].to_dict("records")
         raise ValueError(
-            "Graph dimensions differ across folds; cannot aggregate graph stability."
+            "Outer-test fold sizes differ from the configured value {0}: {1}"
+            .format(expected_test_n, details[:10])
         )
 
-    graph_dir = trait_dir / "graph_diagnostics"
-    ensure_directory(graph_dir)
+    # Metric summaries are based on the observed outer-test folds only.
+    repeats = int(manifest["outer_repetitions"])
+    folds_per_repeat = int(manifest["outer_folds_per_repetition"])
+    protocol_folds_per_trait = repeats * folds_per_repeat
 
-    matrices = np.stack([matrix for _, matrix in graph_items], axis=0)
-    mean_adjacency = np.mean(matrices, axis=0)
-    sd_adjacency = (
-        np.std(matrices, axis=0, ddof=1)
-        if matrices.shape[0] > 1
-        else np.zeros_like(mean_adjacency)
+    metric_wide, metric_long, publication_table = (
+        summarize_predictive_metrics(
+            fold_metrics=fold_metrics,
+            selected_traits=selected_traits,
+            expected_folds_per_trait=protocol_folds_per_trait,
+        )
     )
 
-    save_csv(
-        pd.DataFrame(mean_adjacency).rename_axis("latent_node"),
-        graph_dir / "mean_adjacency.csv",
+    # Load resource measurements and join by trait/repeat/seed/fold.
+    resources = load_resource_records(
+        run_dir=run_dir,
+        selected_traits=selected_traits,
     )
-    save_csv(
-        pd.DataFrame(sd_adjacency).rename_axis("latent_node"),
-        graph_dir / "sd_adjacency.csv",
+    merged, resource_coverage = merge_metrics_and_resources(
+        fold_metrics=fold_metrics,
+        resources=resources,
     )
 
-    upper = np.triu_indices(mean_adjacency.shape[0], k=1)
-    mean_vector = mean_adjacency[upper]
+    if (
+        resource_coverage["prediction_folds_without_resource_records"] > 0
+        and not allow_partial
+    ):
+        raise RuntimeError(
+            "Some prediction folds have no matching resource record. "
+            "Use --allow-partial only if this is an interrupted run."
+        )
 
-    stability_rows: List[Dict[str, Any]] = []
+    resource_summary = summarize_computational_efficiency(
+        merged=merged,
+        selected_traits=selected_traits,
+    )
 
-    for (result, matrix) in graph_items:
-        vector = matrix[upper]
-        stability_rows.append({
-            "dataset": result.dataset,
-            "trait": result.trait,
-            "method": result.method,
-            "repeat": int(result.repeat),
-            "cv_split_seed": int(result.cv_seed),
-            "fold": int(result.fold),
-            "cosine_similarity_to_mean_graph": _cosine_similarity(
-                vector,
-                mean_vector,
+    # Accuracy-cost table: each fold's predictive results aligned to its
+    # parameter/FLOPs/time/latency/memory record.
+    accuracy_cost_columns = list(FOLD_KEY_COLUMNS) + [
+        "n_test_samples",
+        "PCC",
+        "R2",
+        "MSE",
+        "MAE",
+    ]
+    for column in RESOURCE_SUMMARY_COLUMNS:
+        if column in merged.columns and column not in accuracy_cost_columns:
+            accuracy_cost_columns.append(column)
+
+    accuracy_cost_fold = merged[accuracy_cost_columns].copy()
+
+    accuracy_cost_trait = metric_wide.merge(
+        resource_summary,
+        on="trait",
+        how="left",
+        validate="one_to_one",
+    )
+
+    # Output files.
+    predictive_dir = run_dir / "predictive_performance"
+    efficiency_dir = run_dir / "computational_efficiency"
+    tradeoff_dir = run_dir / "accuracy_cost_tradeoff"
+
+    write_csv(
+        fold_metrics,
+        predictive_dir / "outer_test_fold_metrics.csv",
+    )
+    write_csv(
+        metric_wide,
+        predictive_dir / "trait_metrics_summary.csv",
+    )
+    write_csv(
+        metric_long,
+        predictive_dir / "trait_metrics_summary_long.csv",
+    )
+    write_csv(
+        publication_table,
+        predictive_dir / "publication_metrics_mean_sd.csv",
+    )
+
+    write_csv(
+        resources,
+        efficiency_dir / "fold_resources_used_for_evaluation.csv",
+    )
+    write_csv(
+        resource_summary,
+        efficiency_dir / "trait_computational_efficiency_summary.csv",
+    )
+
+    write_csv(
+        accuracy_cost_fold,
+        tradeoff_dir / "fold_accuracy_cost.csv",
+    )
+    write_csv(
+        accuracy_cost_trait,
+        tradeoff_dir / "trait_accuracy_cost_summary.csv",
+    )
+
+    evaluation_manifest: Dict[str, object] = {
+        "project": "DVAGraph-GP",
+        "dataset": manifest.get("dataset", project_config.DATASET_NAME),
+        "method": manifest.get("method", project_config.METHOD_NAME),
+        "source_run_name": manifest.get("run_name"),
+        "source_run_status": manifest.get("status"),
+        "hardware": manifest.get("hardware", {}),
+        "selected_traits": selected_traits,
+        "evaluation_status": (
+            "complete_for_selected_traits"
+            if coverage["is_complete_for_requested_traits"]
+            else "partial_evaluation"
+        ),
+        "partial_evaluation_allowed": bool(allow_partial),
+        "coverage": coverage,
+        "resource_record_coverage": resource_coverage,
+        "n_prediction_folds_evaluated": int(len(fold_metrics)),
+        "n_resource_records_loaded": int(len(resources)),
+        "outer_test_samples_per_fold": expected_test_n,
+        "predictive_metrics": {
+            "metrics": list(METRIC_NAMES),
+            "calculation_unit": "one metric calculation per outer-test fold",
+            "aggregation": "arithmetic mean and sample standard deviation (ddof=1) across fold-level values",
+            "negative_r2_policy": "retain negative values; do not clip",
+            "constant_target_policy": (
+                "PCC and R2 are NaN when their denominators are undefined; "
+                "MSE and MAE remain calculated"
             ),
-            "frobenius_distance_to_mean_graph": float(
-                np.linalg.norm(matrix - mean_adjacency, ord="fro")
-            ),
-            "mean_off_diagonal_edge_weight": float(np.mean(vector)),
-            "sd_off_diagonal_edge_weight": float(np.std(vector, ddof=1))
-            if vector.size > 1 else float("nan"),
-        })
-
-        fold_name = (
-            f"final_adjacency_repeat{int(result.repeat)}_"
-            f"seed{int(result.cv_seed)}_fold{int(result.fold)}.csv"
-        )
-        save_csv(
-            pd.DataFrame(matrix).rename_axis("latent_node"),
-            graph_dir / fold_name,
-        )
-
-    stability = pd.DataFrame(stability_rows).sort_values(
-        ["repeat", "cv_split_seed", "fold"]
-    ).reset_index(drop=True)
-    save_csv(stability, graph_dir / "graph_stability.csv")
-
-    stability_summary = pd.DataFrame([{
-        "n_fold_graphs": int(len(stability)),
-        "mean_cosine_similarity_to_mean_graph": float(
-            stability["cosine_similarity_to_mean_graph"].mean()
-        ),
-        "sd_cosine_similarity_to_mean_graph": float(
-            stability["cosine_similarity_to_mean_graph"].std(ddof=1)
-        ),
-        "mean_frobenius_distance_to_mean_graph": float(
-            stability["frobenius_distance_to_mean_graph"].mean()
-        ),
-        "sd_frobenius_distance_to_mean_graph": float(
-            stability["frobenius_distance_to_mean_graph"].std(ddof=1)
-        ),
-    }])
-    save_csv(stability_summary, graph_dir / "graph_stability_summary.csv")
-
-    if make_figure:
-        try:
-            import matplotlib.pyplot as plt
-
-            figure_dir = trait_dir / "figures"
-            ensure_directory(figure_dir)
-
-            fig, ax = plt.subplots(figsize=(7, 6))
-            image = ax.imshow(mean_adjacency, aspect="equal", origin="lower")
-            ax.set_xlabel("Latent node")
-            ax.set_ylabel("Latent node")
-            ax.set_title("Mean frozen adjacency across outer folds")
-            fig.colorbar(image, ax=ax, label="Edge weight")
-            fig.tight_layout()
-            fig.savefig(
-                figure_dir / "mean_frozen_adjacency.png",
-                dpi=300,
-                bbox_inches="tight",
-            )
-            plt.close(fig)
-        except ImportError:
-            logging.getLogger("DVAGraph-GP.evaluate").warning(
-                "Matplotlib is unavailable; graph heatmap was not generated."
-            )
-
-    return {
-        "graphs_saved": int(len(graph_items)),
-        "graph_shape": list(mean_adjacency.shape),
-        "graph_diagnostics_available": True,
-        "mean_cosine_similarity_to_mean_graph": float(
-            stability["cosine_similarity_to_mean_graph"].mean()
-        ),
+            "target_scale": project_config.PHENOTYPE_TARGET_SCALE,
+            "pooled_repeated_prediction_metrics": False,
+        },
+        "computational_measurements": {
+            "parameter_count": "read from instantiated-model records generated by train.py",
+            "forward_flops": "analytical prediction-path estimate generated by train.py",
+            "training_time": "inner selection + outer refit + outer reference-graph construction",
+            "inference_latency": "batch-1 model-only and end-to-end measurements generated by train.py",
+            "gpu_memory": "peak allocated and reserved GPU memory, training and inference phases",
+            "system_ram": "peak process resident set size (RSS), not total machine RAM",
+            "aggregation": "mean and sample SD across matching outer folds for variable measurements",
+        },
+        "outputs": [
+            "predictive_performance/outer_test_fold_metrics.csv",
+            "predictive_performance/trait_metrics_summary.csv",
+            "predictive_performance/trait_metrics_summary_long.csv",
+            "predictive_performance/publication_metrics_mean_sd.csv",
+            "computational_efficiency/fold_resources_used_for_evaluation.csv",
+            "computational_efficiency/trait_computational_efficiency_summary.csv",
+            "accuracy_cost_tradeoff/fold_accuracy_cost.csv",
+            "accuracy_cost_tradeoff/trait_accuracy_cost_summary.csv",
+        ],
     }
 
-
-# ---------------------------------------------------------------------------
-# 9. Prediction figures
-# ---------------------------------------------------------------------------
-
-def save_prediction_figures(
-    final_oof: pd.DataFrame,
-    trait_dir: Path,
-    *,
-    font_family: Optional[str] = None,
-) -> List[str]:
-    """Save observed-versus-predicted and residual diagnostic figures."""
-
-    try:
-        import matplotlib.pyplot as plt
-    except ImportError:
-        logging.getLogger("DVAGraph-GP.evaluate").warning(
-            "Matplotlib is unavailable; prediction figures were skipped."
-        )
-        return []
-
-    figure_dir = trait_dir / "figures"
-    ensure_directory(figure_dir)
-
-    if font_family:
-        plt.rcParams["font.family"] = font_family
-
-    truth = final_oof["y_true_original"].to_numpy(dtype=np.float64)
-    prediction = final_oof[
-        "y_pred_original_mean_across_repeats"
-    ].to_numpy(dtype=np.float64)
-    residual = truth - prediction
-
-    generated: List[str] = []
-
-    # Figure 1: observed versus repeat-averaged predicted values.
-    fig, ax = plt.subplots(figsize=(7, 6))
-    ax.scatter(truth, prediction, alpha=0.65)
-    lower = float(min(np.min(truth), np.min(prediction)))
-    upper = float(max(np.max(truth), np.max(prediction)))
-    if np.isclose(lower, upper):
-        padding = max(abs(lower) * 0.05, 1.0)
-        lower -= padding
-        upper += padding
-    ax.plot([lower, upper], [lower, upper], linestyle="--")
-    ax.set_xlim(lower, upper)
-    ax.set_ylim(lower, upper)
-    ax.set_xlabel("Observed phenotype")
-    ax.set_ylabel("Predicted phenotype")
-    ax.set_title("Observed vs. repeat-averaged predictions")
-    ax.grid(True, alpha=0.25)
-    fig.tight_layout()
-
-    path = figure_dir / "observed_vs_predicted.png"
-    fig.savefig(path, dpi=300, bbox_inches="tight")
-    plt.close(fig)
-    generated.append(str(path))
-
-    # Figure 2: residuals versus predicted values.
-    fig, ax = plt.subplots(figsize=(7, 5))
-    ax.scatter(prediction, residual, alpha=0.65)
-    ax.axhline(0.0, linestyle="--")
-    ax.set_xlabel("Predicted phenotype")
-    ax.set_ylabel("Residual (observed - predicted)")
-    ax.set_title("Residuals vs. predicted phenotype")
-    ax.grid(True, alpha=0.25)
-    fig.tight_layout()
-
-    path = figure_dir / "residuals_vs_predicted.png"
-    fig.savefig(path, dpi=300, bbox_inches="tight")
-    plt.close(fig)
-    generated.append(str(path))
-
-    return generated
-
-
-# ---------------------------------------------------------------------------
-# 10. Evaluation of one dataset/method/trait
-# ---------------------------------------------------------------------------
-
-def _check_fold_identity_uniqueness(fold_results: Sequence[Any]) -> None:
-    """Prevent duplicate fold result objects from inflating summaries."""
-
-    identities = [
-        (
-            str(r.dataset),
-            str(r.method),
-            str(r.trait),
-            int(r.repeat),
-            int(r.cv_seed),
-            int(r.fold),
-        )
-        for r in fold_results
-    ]
-
-    if len(identities) != len(set(identities)):
-        raise RuntimeError("Duplicate dataset/method/trait/repeat/seed/fold results.")
-
-
-def _build_epoch_outputs(
-    fold_results: Sequence[Any],
-    trait_dir: Path,
-) -> Dict[str, int]:
-    """Save training histories and epoch-selection records."""
-
-    history_frames: List[pd.DataFrame] = []
-    selection_rows: List[Dict[str, Any]] = []
-
-    for result in fold_results:
-        for attr in ("inner_history", "outer_history"):
-            history = _result_value(result, attr, None)
-            if isinstance(history, pd.DataFrame) and not history.empty:
-                history_frames.append(history.copy())
-
-        selection_rows.append({
-            "dataset": result.dataset,
-            "trait": result.trait,
-            "method": result.method,
-            "repeat": int(result.repeat),
-            "cv_split_seed": int(result.cv_seed),
-            "fold": int(result.fold),
-            "inner_split_seed": int(result.inner_split_seed),
-            "selection_seed": int(result.selection_seed),
-            "selected_epoch": int(result.selected_epoch),
-            "inner_epochs_completed": int(result.inner_epochs_completed),
-            "inner_validation_selected_MAE_original": float(
-                result.best_inner_validation_mae_original
-            ),
-            "inner_validation_selected_MSE_original": float(
-                result.best_inner_validation_mse_original
-            ),
-        })
-
-    if history_frames:
-        epoch_history = pd.concat(history_frames, ignore_index=True, sort=False)
-        sort_columns = [
-            c for c in ("repeat", "cv_split_seed", "fold", "stage", "epoch")
-            if c in epoch_history.columns
-        ]
-        if sort_columns:
-            epoch_history = epoch_history.sort_values(sort_columns).reset_index(drop=True)
-    else:
-        epoch_history = pd.DataFrame()
-
-    selection_summary = pd.DataFrame(selection_rows).sort_values(
-        ["repeat", "cv_split_seed", "fold"]
-    ).reset_index(drop=True)
-
-    save_csv(epoch_history, trait_dir / "epoch_losses.csv")
-    save_csv(
-        epoch_history.loc[
-            epoch_history["stage"].eq("inner_epoch_selection")
-        ].copy()
-        if "stage" in epoch_history.columns
-        else pd.DataFrame(),
-        trait_dir / "inner_validation_selection.csv",
+    write_json(
+        predictive_dir / "evaluation_manifest.json",
+        evaluation_manifest,
     )
-    save_csv(selection_summary, trait_dir / "inner_selection_summary.csv")
 
-    loss_columns = [
+    print("=" * 84)
+    print("DVAGraph-GP | Step 06 — Outer-test evaluation")
+    print("=" * 84)
+    print("Run directory:", run_dir)
+    print("Evaluation status:", evaluation_manifest["evaluation_status"])
+    print("Traits:", ", ".join(selected_traits))
+    print("Outer-test folds evaluated:", len(fold_metrics))
+    print("Outer-test sample count per fold:", expected_test_n)
+    print("\nPredictive performance (mean ± sample SD across folds):")
+    print(publication_table.to_string(index=False))
+    print("\nComputational-efficiency summary:")
+    display_columns = [
         column for column in (
-            "prediction_loss",
-            "reconstruction_loss",
-            "kl_loss",
-            "weighted_prediction_loss",
-            "weighted_reconstruction_loss",
-            "weighted_kl_loss",
-            "total_loss",
+            "trait",
+            "total_trainable_parameters",
+            "inference_active_parameters",
+            "gflops_per_sample",
+            "total_training_time_per_outer_fold_seconds_mean",
+            "model_forward_batch1_mean_ms_per_sample_mean",
+            "peak_gpu_allocated_fold_gb_mean",
+            "peak_process_rss_gb_mean",
         )
-        if column in epoch_history.columns
+        if column in resource_summary.columns
     ]
+    if display_columns:
+        print(resource_summary[display_columns].to_string(index=False))
 
-    if loss_columns and "stage" in epoch_history.columns:
-        loss_summary = mean_sd_table(
-            epoch_history,
-            ["dataset", "trait", "method", "stage"],
-            loss_columns,
-        )
-    else:
-        loss_summary = pd.DataFrame()
-
-    save_csv(loss_summary, trait_dir / "loss_summary.csv")
+    print("\nSaved evaluation tables:")
+    print("  ", predictive_dir)
+    print("  ", efficiency_dir)
+    print("  ", tradeoff_dir)
 
     return {
-        "epoch_history_rows": int(len(epoch_history)),
-        "inner_selection_rows": int(
-            len(epoch_history.loc[
-                epoch_history["stage"].eq("inner_epoch_selection")
-            ])
-        ) if "stage" in epoch_history.columns else 0,
-        "selected_fold_count": int(len(selection_summary)),
-    }
-
-
-def _evaluate_one_group(
-    fold_results: Sequence[Any],
-    output_dir: Path,
-    *,
-    settings: Optional[Any],
-    overwrite: bool,
-    make_figures: bool,
-    save_graphs: bool,
-    logger: logging.Logger,
-) -> Dict[str, Any]:
-    """Evaluate one dataset/method/trait result collection."""
-
-    _check_fold_identity_uniqueness(fold_results)
-
-    dataset_names = {str(r.dataset) for r in fold_results}
-    method_names = {str(r.method) for r in fold_results}
-    trait_names = {str(r.trait) for r in fold_results}
-
-    if len(dataset_names) != 1 or len(method_names) != 1 or len(trait_names) != 1:
-        raise ValueError("_evaluate_one_group expects exactly one dataset, method, and trait.")
-
-    dataset = next(iter(dataset_names))
-    method = next(iter(method_names))
-    trait = next(iter(trait_names))
-
-    trait_dir = output_dir / trait
-
-    if trait_dir.exists() and any(trait_dir.iterdir()) and not overwrite:
-        raise FileExistsError(
-            f"Evaluation output already exists: {trait_dir}. "
-            "Set overwrite=True only when intentionally replacing these results."
-        )
-
-    ensure_directory(trait_dir)
-
-    # Standardize and validate fold predictions.
-    frames: List[pd.DataFrame] = []
-    frame_lookup: Dict[Tuple[str, str, str, int, int, int], pd.DataFrame] = {}
-
-    for result in fold_results:
-        frame = _prediction_frame_from_result(result)
-        frames.append(frame)
-        key = (
-            str(result.dataset),
-            str(result.method),
-            str(result.trait),
-            int(result.repeat),
-            int(result.cv_seed),
-            int(result.fold),
-        )
-        frame_lookup[key] = frame
-
-    predictions = pd.concat(frames, ignore_index=True)
-    predictions = predictions.sort_values(
-        ["repeat", "cv_split_seed", "fold", "sample_index_after_y_filter"]
-    ).reset_index(drop=True)
-
-    fold_metrics, metric_audit = build_fold_metrics(
-        fold_results,
-        frame_lookup,
-    )
-
-    # Determine protocol expectations from the supplied TrainingSettings.
-    expected_folds = (
-        getattr(settings, "expected_folds_per_repeat", None)
-        if settings is not None
-        else None
-    )
-    # Do not impose a repeated-K-fold coverage assumption when no experiment
-    # settings were supplied. The current Wheat2000 config explicitly sets
-    # require_each_sample_once_per_repeat=True.
-    require_complete_oof = (
-        bool(getattr(settings, "require_each_sample_once_per_repeat", False))
-        if settings is not None
-        else False
-    )
-
-    final_oof = build_repeated_oof_predictions(
-        predictions,
-        require_complete_repeated_oof=require_complete_oof,
-        expected_folds_per_repeat=expected_folds,
-    )
-
-    # Main summaries: mean +/- SD across outer folds, matching original runner.
-    performance_summary = mean_sd_table(
-        fold_metrics,
-        ["dataset", "trait", "method"],
-        ALL_METRICS,
-    )
-
-    summary_by_repeat = mean_sd_table(
-        fold_metrics,
-        ["dataset", "trait", "method", "repeat", "cv_split_seed"],
-        ALL_METRICS,
-    )
-
-    # Supplementary metrics from repeat-averaged OOF predictions.
-    repeated_metrics = compute_metrics(
-        final_oof["y_true_original"].to_numpy(dtype=np.float64),
-        final_oof["y_pred_original_mean_across_repeats"].to_numpy(dtype=np.float64),
-        prefix="repeat_averaged_oof_",
-    )
-    repeated_calibration = calibration_diagnostics(
-        final_oof["y_true_original"].to_numpy(dtype=np.float64),
-        final_oof["y_pred_original_mean_across_repeats"].to_numpy(dtype=np.float64),
-        prefix="repeat_averaged_oof_",
-    )
-
-    repeated_oof_metrics = pd.DataFrame([{
-        "dataset": dataset,
-        "trait": trait,
-        "method": method,
-        "n_samples": int(len(final_oof)),
-        "n_cv_runs": int(predictions[["repeat", "cv_split_seed"]].drop_duplicates().shape[0]),
-        **repeated_metrics,
-        **repeated_calibration,
-    }])
-
-    # Audit the complete collection, not only individual folds.
-    expected_fold_count = (
-        int(expected_folds) *
-        int(len(getattr(settings, "expected_cv_seeds", ()) or ()))
-        if settings is not None
-        and expected_folds is not None
-        and getattr(settings, "expected_cv_seeds", None) is not None
-        else None
-    )
-
-    observed_fold_count = int(len(fold_metrics))
-    all_pcc_finite = bool(fold_metrics["orig_pcc_is_finite"].all())
-    no_constant_predictions = bool(
-        (~fold_metrics["predictions_effectively_constant"]).all()
-    )
-    all_partition_audits_pass = bool(
-        fold_metrics["partition_audit_pass"].all()
-    )
-    all_metric_audits_pass = bool(metric_audit["pass"].all())
-    all_selected_epochs_valid = bool(
-        (
-            fold_metrics["selected_epoch"].ge(1)
-            & fold_metrics["selected_epoch"].le(
-                fold_metrics["inner_epochs_completed"]
-            )
-        ).all()
-    )
-
-    performance_eligible = bool(
-        all_pcc_finite
-        and no_constant_predictions
-        and all_partition_audits_pass
-        and all_metric_audits_pass
-        and all_selected_epochs_valid
-        and (
-            expected_fold_count is None
-            or observed_fold_count == expected_fold_count
-        )
-    )
-
-    validity = pd.DataFrame([{
-        "dataset": dataset,
-        "trait": trait,
-        "method": method,
-        "expected_fold_rows": (
-            expected_fold_count
-            if expected_fold_count is not None
-            else observed_fold_count
-        ),
-        "observed_fold_rows": observed_fold_count,
-        "all_folds_have_finite_PCC": all_pcc_finite,
-        "constant_prediction_fold_count": int(
-            fold_metrics["predictions_effectively_constant"].sum()
-        ),
-        "all_partition_audits_pass": all_partition_audits_pass,
-        "all_metric_audits_pass": all_metric_audits_pass,
-        "all_selected_epochs_valid": all_selected_epochs_valid,
-        "complete_repeated_oof_required": require_complete_oof,
-        "repeat_averaged_oof_sample_count": int(len(final_oof)),
-        "performance_summary_eligible": performance_eligible,
-    }])
-
-    performance_summary["performance_summary_eligible"] = performance_eligible
-    summary_by_repeat["performance_summary_eligible"] = performance_eligible
-
-    # Save primary and supplementary tables.
-    save_csv(fold_metrics, trait_dir / "fold_metrics.csv")
-    save_csv(performance_summary, trait_dir / "summary_metrics.csv")
-    save_csv(summary_by_repeat, trait_dir / "summary_by_repeat.csv")
-    save_csv(predictions, trait_dir / "oof_predictions.csv")
-    save_csv(final_oof, trait_dir / "final_repeated_oof_predictions.csv")
-    save_csv(repeated_oof_metrics, trait_dir / "repeated_oof_metrics.csv")
-    save_csv(metric_audit, trait_dir / "metric_audit.csv")
-    save_csv(validity, trait_dir / "performance_validity_audit.csv")
-
-    # Calibration diagnostics per fold.
-    calibration_columns = [
-        "dataset",
-        "trait",
-        "method",
-        "repeat",
-        "cv_split_seed",
-        "fold",
-        "orig_PCC",
-        "orig_R2",
-        "orig_RMSE",
-        "orig_MSE",
-        "orig_MAE",
-        "orig_observed_mean",
-        "orig_predicted_mean",
-        "orig_observed_sd",
-        "orig_predicted_sd",
-        "orig_prediction_sd_ratio",
-        "orig_mean_bias_pred_minus_obs",
-        "orig_calibration_slope_pred_on_obs",
-        "orig_calibration_intercept",
-    ]
-    save_csv(
-        fold_metrics.loc[:, calibration_columns].copy(),
-        trait_dir / "calibration_diagnostics.csv",
-    )
-
-    epoch_counts = _build_epoch_outputs(fold_results, trait_dir)
-
-    graph_summary: Dict[str, Any] = {
-        "graphs_saved": 0,
-        "graph_diagnostics_available": False,
-    }
-    if save_graphs:
-        graph_summary = save_graph_diagnostics(
-            fold_results,
-            trait_dir,
-            make_figure=make_figures,
-        )
-
-    figure_paths: List[str] = []
-    if make_figures:
-        figure_paths = save_prediction_figures(final_oof, trait_dir)
-
-        caption = (
-            "Observed-versus-predicted and residual diagnostic plots are based "
-            "on repeat-averaged outer-test predictions. These figures are "
-            "descriptive; the primary performance evidence is the fold-level "
-            "PCC, R2, RMSE, MSE, and MAE summary across outer folds."
-        )
-        (trait_dir / "figures" / "prediction_figures_caption.txt").write_text(
-            caption,
-            encoding="utf-8",
-        )
-
-    manifest = {
-        "dataset": dataset,
-        "trait": trait,
-        "method": method,
-        "n_outer_fold_evaluations": observed_fold_count,
-        "n_prediction_rows": int(len(predictions)),
-        "n_unique_samples_in_repeat_averaged_oof": int(len(final_oof)),
-        "n_cv_runs": int(
-            predictions[["repeat", "cv_split_seed"]].drop_duplicates().shape[0]
-        ),
-        "primary_metrics": [
-            "Pearson correlation coefficient (PCC)",
-            "Coefficient of determination (R2)",
-            "Mean squared error (MSE)",
-            "Mean absolute error (MAE)",
-        ],
-        "additional_metric": "Root mean squared error (RMSE), retained to match the original runner",
-        "metric_scale": "Original phenotype units supplied to train.py; no metric-time scaling",
-        "primary_aggregation": "Mean and sample SD of fold-level metrics across outer folds",
-        "supplementary_aggregation": (
-            "For each sample, average its held-out predictions across distinct "
-            "(repeat, cv_split_seed) runs, then calculate supplementary OOF metrics"
-        ),
-        "pcc_undefined_if": (
-            "Fewer than three observations or effectively constant observed/predicted values"
-        ),
-        "no_nonfinite_pairwise_deletion": True,
-        "performance_summary_eligible": performance_eligible,
-        "graph_diagnostics": graph_summary,
-        "epoch_outputs": epoch_counts,
-        "figures": figure_paths,
-        "output_files": [
-            "fold_metrics.csv",
-            "summary_metrics.csv",
-            "summary_by_repeat.csv",
-            "oof_predictions.csv",
-            "final_repeated_oof_predictions.csv",
-            "repeated_oof_metrics.csv",
-            "metric_audit.csv",
-            "performance_validity_audit.csv",
-            "calibration_diagnostics.csv",
-            "epoch_losses.csv",
-            "inner_validation_selection.csv",
-            "inner_selection_summary.csv",
-            "loss_summary.csv",
-        ],
-    }
-    save_json(manifest, trait_dir / "evaluation_manifest.json")
-
-    logger.info(
-        "Evaluation complete | dataset=%s | trait=%s | method=%s | "
-        "folds=%d | repeated-OOF samples=%d | eligible=%s",
-        dataset,
-        trait,
-        method,
-        observed_fold_count,
-        len(final_oof),
-        performance_eligible,
-    )
-
-    return {
-        "trait_directory": str(trait_dir),
         "fold_metrics": fold_metrics,
-        "summary_metrics": performance_summary,
-        "summary_by_repeat": summary_by_repeat,
-        "oof_predictions": predictions,
-        "final_repeated_oof_predictions": final_oof,
-        "repeated_oof_metrics": repeated_oof_metrics,
-        "metric_audit": metric_audit,
-        "performance_validity_audit": validity,
-        "graph_summary": graph_summary,
-        "performance_summary_eligible": performance_eligible,
+        "metric_summary": metric_wide,
+        "publication_table": publication_table,
+        "resource_summary": resource_summary,
+        "accuracy_cost_fold": accuracy_cost_fold,
+        "accuracy_cost_trait": accuracy_cost_trait,
+        "evaluation_manifest": evaluation_manifest,
     }
 
 
-# ---------------------------------------------------------------------------
-# 11. Public entry point
-# ---------------------------------------------------------------------------
+# =============================================================================
+# 8. COMMAND-LINE INTERFACE
+# =============================================================================
 
-def evaluate_cross_validation(
-    fold_results: Sequence[Any],
-    output_dir: Optional[Path] = None,
-    *,
-    settings: Optional[Any] = None,
-    overwrite: Optional[bool] = None,
-    make_figures: bool = True,
-    save_graphs: bool = True,
-    logger: Optional[logging.Logger] = None,
-) -> Dict[str, Dict[str, Any]]:
-    """
-    Evaluate all fold results returned by train.run_cross_validation().
-
-    Parameters
-    ----------
-    fold_results:
-        List of FoldTrainingResult objects from train.py.
-    output_dir:
-        Root result directory. If omitted, settings.output_dir is used.
-        For the current Wheat2000 setup, this should be config.OUTPUT_ROOT.
-    settings:
-        Optional TrainingSettings object. Used for expected CV fold counts,
-        repeated-OOF coverage policy, and overwrite behavior.
-    overwrite:
-        Whether existing per-trait evaluation directories may be replaced.
-        If None, settings.overwrite_existing is used (False by default).
-    make_figures:
-        Generate prediction and graph heatmap figures.
-    save_graphs:
-        Save fold adjacency matrices and graph stability diagnostics.
-    logger:
-        Optional experiment logger.
-
-    Returns
-    -------
-    Dictionary keyed by "dataset::method::trait", containing result tables.
-    """
-
-    if not fold_results:
-        raise ValueError("fold_results is empty; there is nothing to evaluate.")
-
-    logger = get_logger(logger)
-
-    if output_dir is None:
-        if settings is None or getattr(settings, "output_dir", None) is None:
-            raise ValueError(
-                "Provide output_dir or settings with a non-empty output_dir."
-            )
-        output_dir = Path(settings.output_dir)
-    else:
-        output_dir = Path(output_dir)
-
-    if overwrite is None:
-        overwrite = bool(
-            getattr(settings, "overwrite_existing", False)
-            if settings is not None
-            else False
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Evaluate saved DVAGraph-GP outer-test predictions and aggregate "
+            "computational-efficiency records."
         )
-
-    # Group by dataset/method/trait so the evaluator can support multiple traits
-    # and can also be reused when a caller supplies more than one dataset.
-    grouped: Dict[Tuple[str, str, str], List[Any]] = {}
-
-    for result in fold_results:
-        key = (
-            str(_result_value(result, "dataset")),
-            str(_result_value(result, "method")),
-            str(_result_value(result, "trait")),
-        )
-        grouped.setdefault(key, []).append(result)
-
-    logger.info("=" * 76)
-    logger.info("DVAGraph-GP evaluation started")
-    logger.info("Fold result objects: %d", len(fold_results))
-    logger.info("Dataset/method/trait groups: %d", len(grouped))
-    logger.info("Output root: %s", output_dir)
-    logger.info("Primary metrics: PCC, R2, MSE, MAE (+ RMSE)")
-    logger.info("Metric scale: original phenotype units supplied to train.py")
-    logger.info("=" * 76)
-
-    outputs: Dict[str, Dict[str, Any]] = {}
-
-    for (dataset, method, trait), group_results in sorted(grouped.items()):
-        if len(grouped) == 1:
-            group_output_dir = output_dir
-        else:
-            group_output_dir = (
-                output_dir
-                / str(dataset)
-                / str(method)
-            )
-
-        result = _evaluate_one_group(
-            group_results,
-            group_output_dir,
-            settings=settings,
-            overwrite=bool(overwrite),
-            make_figures=bool(make_figures),
-            save_graphs=bool(save_graphs),
-            logger=logger,
-        )
-        outputs[f"{dataset}::{method}::{trait}"] = result
-
-    logger.info(
-        "DVAGraph-GP evaluation completed for %d group(s).",
-        len(outputs),
     )
-    return outputs
+    parser.add_argument(
+        "--run-dir",
+        type=Path,
+        default=project_config.OUTPUT_ROOT,
+        help="Training run directory containing run_manifest.json and predictions/.",
+    )
+    parser.add_argument(
+        "--traits",
+        nargs="+",
+        choices=list(project_config.TRAITS_TO_RUN),
+        default=None,
+        help="Optional subset of traits from the training run.",
+    )
+    parser.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help=(
+            "Allow evaluation of an intentionally limited or interrupted run. "
+            "Outputs will be explicitly labelled partial."
+        ),
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    evaluate_run(
+        run_dir=args.run_dir,
+        allow_partial=bool(args.allow_partial),
+        traits=args.traits,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 
 
 __all__ = [
-    "PRIMARY_METRICS",
-    "ALL_METRICS",
-    "safe_corr",
-    "compute_metrics",
-    "calibration_diagnostics",
-    "mean_sd_table",
-    "build_fold_metrics",
-    "build_repeated_oof_predictions",
-    "save_graph_diagnostics",
-    "save_prediction_figures",
-    "evaluate_cross_validation",
+    "calculate_metrics",
+    "validate_run_coverage",
+    "load_outer_test_predictions",
+    "summarize_predictive_metrics",
+    "load_resource_records",
+    "merge_metrics_and_resources",
+    "summarize_computational_efficiency",
+    "evaluate_run",
 ]
