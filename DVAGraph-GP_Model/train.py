@@ -1,1353 +1,1596 @@
 from __future__ import annotations
 
-import os
-
-# Must be set before importing torch. config.py also sets this before its own
-# torch import; keeping it here makes direct imports of train.py safer.
-os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
-
+import argparse
 import gc
+import json
 import logging
-import re
-from dataclasses import dataclass, field
+import math
+import os
+import platform
+import random
+import threading
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple, Union
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+
+# Import config before torch: config.py sets CUBLAS_WORKSPACE_CONFIG.
+import config as project_config
+
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from model import (
-    LATENT_DIM,
-    GRAPH_TOP_K,
-    CHEBYSHEV_DEGREE,
-    DILATION_RATES,
-    BRANCH_KERNEL_SIZE,
-    DROPOUT_RATE,
-    LAMBDA_PRED as MODEL_LAMBDA_PRED,
-    LAMBDA_RECON as MODEL_LAMBDA_RECON,
-    LAMBDA_KL as MODEL_LAMBDA_KL,
+from data import FoldData, Wheat2000DataModule
+from models.model import (
     DVAGraphGP,
+    count_trainable_parameters,
     dvagraph_loss,
 )
 
-from utils import (
-    derive_stage_seeds,
-    make_torch_generator,
-    set_global_seed,
-)
+
+# =============================================================================
+# 1. REPRODUCIBILITY AND DEVICE HELPERS
+# =============================================================================
+
+def seed_everything(seed: int) -> None:
+    """Set Python, NumPy and PyTorch random seeds for a reproducible run."""
+    seed = int(seed)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+
+    if project_config.DETERMINISTIC_TORCH:
+        torch.use_deterministic_algorithms(True)
+        if hasattr(torch.backends, "cudnn"):
+            torch.backends.cudnn.deterministic = True
+            torch.backends.cudnn.benchmark = False
 
 
-# ---------------------------------------------------------------------------
-# 1. Fold-specification interface
-# ---------------------------------------------------------------------------
+def resolve_device(requested: str = "auto") -> torch.device:
+    """Resolve auto/cpu/cuda device selection and apply configured CPU threads."""
+    requested = str(requested).lower()
 
-class FoldSpecLike(Protocol):
-    """Structural interface expected from data.py's OuterInnerFoldSpec."""
-
-    repeat: int
-    cv_seed: int
-    fold: int
-    inner_split_seed: int
-    inner_train_indices: np.ndarray
-    inner_validation_indices: np.ndarray
-    outer_train_indices: np.ndarray
-    outer_test_indices: np.ndarray
-
-
-# ---------------------------------------------------------------------------
-# 2. Reusable training settings
-# ---------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class TrainingSettings:
-    """
-    Settings for the reusable training engine.
-
-    These are experiment settings, not model-architecture parameters.
-    The mathematical architecture is fixed in model.py.
-
-    For a new dataset or CV protocol, create a new instance or construct one
-    using TrainingSettings.from_config(config).
-    """
-
-    batch_size: int = 32
-    max_epochs: int = 220
-    learning_rate: float = 1e-3
-    weight_decay: float = 1e-4
-    grad_clip_norm: float = 5.0
-    optimizer_name: str = "AdamW"
-
-    early_stopping_patience: int = 35
-    min_epochs_before_stopping: int = 45
-    early_stopping_min_delta: float = 1e-4
-    epoch_selection_metric: str = "inner_validation_MAE_original_minimum"
-    epoch_selection_tie_break: str = "earliest_epoch"
-
-    lambda_pred: float = MODEL_LAMBDA_PRED
-    lambda_recon: float = MODEL_LAMBDA_RECON
-    lambda_kl: float = MODEL_LAMBDA_KL
-
-    device: Optional[Union[str, torch.device]] = None
-    deterministic_torch: bool = True
-    graph_freeze_batch_size: int = 256
-    num_workers: int = 0
-
-    # Optional protocol expectations. If supplied, these are checked against
-    # fold_specs; train.py does not generate or modify the protocol.
-    expected_cv_seeds: Optional[Tuple[int, ...]] = None
-    expected_folds_per_repeat: Optional[int] = None
-    require_each_sample_once_per_repeat: bool = True
-    require_outer_partition_complete: bool = True
-    require_inner_partition_complete: bool = True
-
-    # Preserve the seed derivation used by the original Wheat2000 runner.
-    # Other experiments can override these constants in their own config.
-    cv_seed_multiplier: int = 10000
-    fold_seed_multiplier: int = 101
-    selection_seed_offset: int = 17
-    refit_seed_offset: int = 37
-
-    save_fold_checkpoints: bool = False
-    overwrite_existing: bool = False
-    output_dir: Optional[Union[str, Path]] = None
-
-    dataset_name: str = "unspecified_dataset"
-    method_name: str = "DVAGraph-GP"
-
-    @classmethod
-    def from_config(cls, config_module: Any, **overrides: Any) -> "TrainingSettings":
-        """
-        Build settings from the constants in config.py.
-
-        Missing optional config constants fall back to the defaults above.
-        This keeps train.py usable with different experiment configurations.
-        """
-
-        mapping = {
-            "batch_size": "BATCH_SIZE",
-            "max_epochs": "MAX_EPOCHS",
-            "learning_rate": "LEARNING_RATE",
-            "weight_decay": "WEIGHT_DECAY",
-            "grad_clip_norm": "GRAD_CLIP_NORM",
-            "optimizer_name": "OPTIMIZER_NAME",
-            "early_stopping_patience": "EARLY_STOPPING_PATIENCE",
-            "min_epochs_before_stopping": "MIN_EPOCHS_BEFORE_STOPPING",
-            "early_stopping_min_delta": "EARLY_STOPPING_MIN_DELTA_ORIGINAL_MAE",
-            "epoch_selection_metric": "EPOCH_SELECTION_METRIC",
-            "epoch_selection_tie_break": "EPOCH_SELECTION_TIE_BREAK",
-            "lambda_pred": "LAMBDA_PRED",
-            "lambda_recon": "LAMBDA_RECON",
-            "lambda_kl": "LAMBDA_KL",
-            "device": "DEVICE",
-            "deterministic_torch": "DETERMINISTIC_TORCH",
-            "save_fold_checkpoints": "SAVE_FOLD_CHECKPOINTS",
-            "overwrite_existing": "OVERWRITE_EXISTING",
-            "output_dir": "OUTPUT_ROOT",
-            "dataset_name": "DATASET_NAME",
-            "method_name": "METHOD_NAME",
-            "expected_cv_seeds": "CV_SEEDS",
-            "expected_folds_per_repeat": "N_FOLDS",
-            "graph_freeze_batch_size": "GRAPH_FREEZE_BATCH_SIZE",
-        }
-
-        values: Dict[str, Any] = {}
-        defaults = cls()
-
-        for field_name, config_name in mapping.items():
-            if hasattr(config_module, config_name):
-                value = getattr(config_module, config_name)
-                if field_name == "expected_cv_seeds":
-                    value = tuple(int(v) for v in value)
-                values[field_name] = value
-            else:
-                values[field_name] = getattr(defaults, field_name)
-
-        values.update(overrides)
-        return cls(**values)
-
-    @property
-    def resolved_device(self) -> torch.device:
-        if self.device is None:
-            return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        return torch.device(self.device)
-
-
-# ---------------------------------------------------------------------------
-# 3. Result containers
-# ---------------------------------------------------------------------------
-
-@dataclass
-class InnerSelectionResult:
-    selected_epoch: int
-    best_validation_mae_original: float
-    best_validation_mse_original: float
-    epochs_completed: int
-    selection_seed: int
-    history: pd.DataFrame
-    checkpoint_path: Optional[str] = None
-
-
-@dataclass
-class OuterRefitResult:
-    y_true_original: np.ndarray
-    y_pred_original: np.ndarray
-    test_indices: np.ndarray
-    test_sample_ids: np.ndarray
-    history: pd.DataFrame
-    final_adjacency: np.ndarray
-    trainable_parameters: int
-    refit_seed: int
-    checkpoint_path: Optional[str] = None
-
-
-@dataclass
-class FoldTrainingResult:
-    dataset: str
-    method: str
-    trait: str
-
-    repeat: int
-    cv_seed: int
-    fold: int
-    inner_split_seed: int
-
-    selection_seed: int
-    refit_seed: int
-
-    selected_epoch: int
-    inner_epochs_completed: int
-    best_inner_validation_mae_original: float
-    best_inner_validation_mse_original: float
-
-    inner_history: pd.DataFrame
-    outer_history: pd.DataFrame
-
-    test_indices: np.ndarray
-    test_sample_ids: np.ndarray
-    y_true_original: np.ndarray
-    y_pred_original: np.ndarray
-
-    final_adjacency: np.ndarray
-    trainable_parameters: int
-    partition_audit: Dict[str, bool]
-
-    inner_checkpoint_path: Optional[str] = None
-    outer_checkpoint_path: Optional[str] = None
-
-    @property
-    def prediction_frame(self) -> pd.DataFrame:
-        """Held-out predictions in original phenotype units."""
-
-        return pd.DataFrame({
-            "dataset": self.dataset,
-            "method": self.method,
-            "trait": self.trait,
-            "repeat": self.repeat,
-            "cv_split_seed": self.cv_seed,
-            "fold": self.fold,
-            "inner_split_seed": self.inner_split_seed,
-            "selection_seed": self.selection_seed,
-            "refit_seed": self.refit_seed,
-            "selected_epoch": self.selected_epoch,
-            "sample_id": self.test_sample_ids,
-            "sample_index_after_y_filter": self.test_indices,
-            "y_true_original": self.y_true_original,
-            "y_pred_original": self.y_pred_original,
-            "residual_original": self.y_true_original - self.y_pred_original,
-        })
-
-
-# ---------------------------------------------------------------------------
-# 4. Configuration and model-contract validation
-# ---------------------------------------------------------------------------
-
-def validate_training_settings(settings: TrainingSettings) -> None:
-    """Validate optimization settings without imposing dataset-specific sizes."""
-
-    if settings.batch_size < 1:
-        raise ValueError("batch_size must be >= 1.")
-    if settings.max_epochs < 1:
-        raise ValueError("max_epochs must be >= 1.")
-    if settings.learning_rate <= 0:
-        raise ValueError("learning_rate must be positive.")
-    if settings.weight_decay < 0:
-        raise ValueError("weight_decay cannot be negative.")
-    if settings.grad_clip_norm <= 0:
-        raise ValueError("grad_clip_norm must be positive.")
-    if settings.early_stopping_patience < 1:
-        raise ValueError("early_stopping_patience must be >= 1.")
-    if settings.min_epochs_before_stopping < 1:
-        raise ValueError("min_epochs_before_stopping must be >= 1.")
-    if settings.early_stopping_min_delta < 0:
-        raise ValueError("early_stopping_min_delta cannot be negative.")
-    if settings.graph_freeze_batch_size < 1:
-        raise ValueError("graph_freeze_batch_size must be >= 1.")
-    if settings.num_workers < 0:
-        raise ValueError("num_workers cannot be negative.")
-    if settings.optimizer_name.lower() != "adamw":
-        raise NotImplementedError(
-            "This approved training engine currently implements AdamW only."
+    if requested == "auto":
+        device = torch.device(
+            "cuda" if torch.cuda.is_available() else "cpu"
         )
-    if settings.epoch_selection_metric != "inner_validation_MAE_original_minimum":
-        raise ValueError(
-            "The approved epoch-selection criterion is minimum original-scale "
-            "inner-validation MAE."
-        )
-    if settings.epoch_selection_tie_break != "earliest_epoch":
-        raise ValueError("The approved tie-break rule is earliest_epoch.")
-    if min(settings.lambda_pred, settings.lambda_recon, settings.lambda_kl) < 0:
-        raise ValueError("Loss weights cannot be negative.")
+    elif requested == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "CUDA was requested, but torch.cuda.is_available() is False."
+            )
+        device = torch.device("cuda")
+    elif requested == "cpu":
+        device = torch.device("cpu")
+    else:
+        raise ValueError("Device must be one of: auto, cpu, cuda.")
 
-
-def validate_model_contract() -> None:
-    """
-    Guard the fixed approved main architecture.
-
-    These are model-level constants, not dataset-specific training settings.
-    Changing the architecture requires an explicit model revision.
-    """
-
-    expected = {
-        "latent_dim": (LATENT_DIM, 64),
-        "graph_top_k": (GRAPH_TOP_K, 8),
-        "Chebyshev degree": (CHEBYSHEV_DEGREE, 2),
-        "dilation rates": (tuple(DILATION_RATES), (2, 4, 6)),
-        "branch kernel size": (BRANCH_KERNEL_SIZE, 3),
-        "dropout": (DROPOUT_RATE, 0.20),
-    }
-    mismatches = [
-        f"{name}: model.py={actual!r}, approved={required!r}"
-        for name, (actual, required) in expected.items()
-        if actual != required
-    ]
-    if mismatches:
-        raise RuntimeError(
-            "model.py does not match the approved DVAGraph-GP architecture:\n- "
-            + "\n- ".join(mismatches)
+    if device.type == "cpu":
+        torch.set_num_threads(
+            int(project_config.CPU_NUM_THREADS_IF_NO_CUDA)
         )
 
-
-# ---------------------------------------------------------------------------
-# 5. Reproducibility, loaders, and optimizer
-# ---------------------------------------------------------------------------
-
-def _validate_xy(
-    X: np.ndarray,
-    y: Optional[np.ndarray] = None,
-    *,
-    name: str = "partition",
-) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-    """
-    Validate already-prepared arrays.
-
-    No imputation, normalization, scaling, encoding, or feature selection occurs.
-    Conversion to float32 is solely for PyTorch computation.
-    """
-
-    X_array = np.asarray(X)
-    if X_array.ndim != 2:
-        raise ValueError(f"{name}: X must be [n_samples, n_features], got {X_array.shape}.")
-    if X_array.shape[0] < 1 or X_array.shape[1] < 1:
-        raise ValueError(f"{name}: X must have nonzero sample and feature dimensions.")
-    if not np.isfinite(X_array).all():
-        raise ValueError(
-            f"{name}: X contains NaN or infinite values. train.py does not impute."
-        )
-
-    X_array = np.ascontiguousarray(X_array, dtype=np.float32)
-
-    if y is None:
-        return X_array, None
-
-    y_array = np.asarray(y, dtype=np.float64).reshape(-1)
-    if y_array.shape[0] != X_array.shape[0]:
-        raise ValueError(
-            f"{name}: X/y sample mismatch ({X_array.shape[0]} vs {y_array.shape[0]})."
-        )
-    if not np.isfinite(y_array).all():
-        raise ValueError(
-            f"{name}: y contains NaN or infinite values. train.py does not impute."
-        )
-
-    # Keep targets in their supplied/original units. Conversion to float32 is
-    # performed only when creating the PyTorch tensor.
-    return X_array, y_array
+    return device
 
 
-def make_data_loader(
+def synchronize(device: torch.device) -> None:
+    """Synchronize CUDA work before wall-clock measurements."""
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def derived_fold_seeds(cv_split_seed: int, fold: int) -> Tuple[int, int]:
+    """Return the locked inner-selection and outer-refit seeds."""
+    selection_seed = (
+        int(cv_split_seed) * project_config.CV_SEED_MULTIPLIER
+        + int(fold) * project_config.FOLD_INDEX_MULTIPLIER
+        + project_config.SELECTION_SEED_OFFSET
+    )
+    refit_seed = (
+        int(cv_split_seed) * project_config.CV_SEED_MULTIPLIER
+        + int(fold) * project_config.FOLD_INDEX_MULTIPLIER
+        + project_config.REFIT_SEED_OFFSET
+    )
+    return int(selection_seed), int(refit_seed)
+
+
+# =============================================================================
+# 2. DATA LOADER AND TRAINING PRIMITIVES
+# =============================================================================
+
+def make_loader(
     X: np.ndarray,
     y: np.ndarray,
-    *,
-    settings: TrainingSettings,
-    seed: int,
     shuffle: bool,
+    seed: int,
+    device: torch.device,
 ) -> DataLoader:
-    """Build a deterministic loader without changing the data values."""
+    """Build a deterministic DataLoader without preprocessing the arrays."""
+    X_array = np.ascontiguousarray(X, dtype=np.float32)
+    y_array = np.ascontiguousarray(y, dtype=np.float32)
 
-    X_array, y_array = _validate_xy(X, y, name="DataLoader")
-    assert y_array is not None
+    if X_array.ndim != 2:
+        raise ValueError("X must be a two-dimensional matrix.")
+    if y_array.ndim == 1:
+        y_array = y_array.reshape(-1, 1)
+    if y_array.ndim != 2 or y_array.shape[1] != 1:
+        raise ValueError("y must have shape [n_samples] or [n_samples, 1].")
+    if X_array.shape[0] != y_array.shape[0]:
+        raise ValueError("X and y contain different numbers of observations.")
+    if X_array.shape[0] == 0:
+        raise ValueError("Cannot create a DataLoader for an empty partition.")
+    if not np.isfinite(X_array).all() or not np.isfinite(y_array).all():
+        raise ValueError("X or y contains non-finite values.")
 
-    generator = make_torch_generator(seed)
+    generator = torch.Generator()
+    generator.manual_seed(int(seed))
 
     dataset = TensorDataset(
         torch.from_numpy(X_array),
-        torch.from_numpy(np.ascontiguousarray(y_array.reshape(-1, 1), dtype=np.float32)),
+        torch.from_numpy(y_array),
     )
 
     return DataLoader(
         dataset,
-        batch_size=int(settings.batch_size),
+        batch_size=int(project_config.BATCH_SIZE),
         shuffle=bool(shuffle),
-        num_workers=int(settings.num_workers),
-        generator=generator if shuffle else None,
-        pin_memory=settings.resolved_device.type == "cuda",
+        num_workers=int(project_config.NUM_WORKERS),
+        pin_memory=(
+            bool(project_config.PIN_MEMORY_IF_CUDA)
+            and device.type == "cuda"
+        ),
         drop_last=False,
+        generator=generator,
     )
 
-
-def make_optimizer(
-    model: nn.Module,
-    settings: TrainingSettings,
-) -> torch.optim.Optimizer:
-    """Construct the optimizer specified for the experiment."""
-
-    return torch.optim.AdamW(
-        model.parameters(),
-        lr=float(settings.learning_rate),
-        weight_decay=float(settings.weight_decay),
-    )
-
-
-# ---------------------------------------------------------------------------
-# 6. One training epoch
-# ---------------------------------------------------------------------------
 
 def train_one_epoch(
     model: DVAGraphGP,
     loader: DataLoader,
     optimizer: torch.optim.Optimizer,
-    settings: TrainingSettings,
+    device: torch.device,
 ) -> Dict[str, float]:
     """
-    Fit one epoch using sampled Z and the dynamic minibatch graph.
+    Run one stochastic training epoch using sampled Z and the composite loss.
 
-    The model's training-mode forward pass is responsible for:
-      - VAE reparameterization;
-      - genotype reconstruction;
-      - dynamic sparse graph construction from sampled Z;
-      - degree-2 Chebyshev filtering;
-      - global mean pooling and phenotype regression.
-
-    The loss is the approved weighted sum of prediction MSE, reconstruction
-    MSE, and KL divergence. Phenotype targets are not scaled in this module.
+    The model's training-mode forward pass constructs a fresh graph from the
+    sampled latent representation of each current mini-batch.
     """
-
     model.train()
-    device = settings.resolved_device
 
-    metric_names = (
-        "prediction_loss",
-        "reconstruction_loss",
-        "kl_loss",
-        "weighted_prediction_loss",
-        "weighted_reconstruction_loss",
-        "weighted_kl_loss",
-        "total_loss",
-    )
-    totals = {name: 0.0 for name in metric_names}
-    gradient_norm_sum = 0.0
-    n_samples = 0
-    n_batches = 0
+    tracked = {
+        "total_loss": 0.0,
+        "prediction_loss": 0.0,
+        "reconstruction_loss": 0.0,
+        "kl_loss": 0.0,
+    }
+    n_observations = 0
 
-    for X_batch, y_batch in loader:
-        X_batch = X_batch.to(device=device, dtype=torch.float32, non_blocking=True)
-        y_batch = y_batch.to(device=device, dtype=torch.float32, non_blocking=True)
+    for x_batch, y_batch in loader:
+        x_batch = x_batch.to(
+            device,
+            dtype=torch.float32,
+            non_blocking=(device.type == "cuda"),
+        )
+        y_batch = y_batch.to(
+            device,
+            dtype=torch.float32,
+            non_blocking=(device.type == "cuda"),
+        )
 
         optimizer.zero_grad(set_to_none=True)
 
-        output = model(X_batch)
+        output = model(x_batch)
         loss, components = dvagraph_loss(
             output,
             y_batch,
-            lambda_pred=float(settings.lambda_pred),
-            lambda_recon=float(settings.lambda_recon),
-            lambda_kl=float(settings.lambda_kl),
+            project_config.MODEL_CONFIG,
         )
 
-        if not torch.isfinite(loss).item():
-            raise FloatingPointError("Non-finite total loss during training.")
+        if not bool(torch.isfinite(loss).item()):
+            raise FloatingPointError(
+                "Non-finite composite training loss encountered."
+            )
 
         loss.backward()
-
-        gradient_norm = torch.nn.utils.clip_grad_norm_(
+        torch.nn.utils.clip_grad_norm_(
             model.parameters(),
-            max_norm=float(settings.grad_clip_norm),
-            error_if_nonfinite=True,
+            max_norm=float(project_config.GRAD_CLIP_NORM),
+            norm_type=2.0,
         )
         optimizer.step()
 
-        batch_size = int(X_batch.shape[0])
-        for name in metric_names:
-            totals[name] += float(components[name].detach().item()) * batch_size
+        batch_n = int(x_batch.shape[0])
+        n_observations += batch_n
 
-        gradient_norm_sum += float(gradient_norm.detach().item())
-        n_samples += batch_size
-        n_batches += 1
+        for key in tracked:
+            tracked[key] += float(components[key].detach().item()) * batch_n
 
-    if n_samples == 0:
-        raise RuntimeError("The training loader produced no observations.")
+    if n_observations == 0:
+        raise RuntimeError("Training DataLoader produced no observations.")
 
-    metrics = {name: value / n_samples for name, value in totals.items()}
-    metrics["mean_preclip_gradient_norm"] = gradient_norm_sum / max(n_batches, 1)
-    metrics["n_training_observations"] = int(n_samples)
-    metrics["n_training_batches"] = int(n_batches)
-    return metrics
-
-
-# ---------------------------------------------------------------------------
-# 7. Training-partition graph freezing and deterministic prediction
-# ---------------------------------------------------------------------------
-
-@torch.no_grad()
-def freeze_training_partition_graph(
-    model: DVAGraphGP,
-    X_training: np.ndarray,
-    settings: TrainingSettings,
-) -> np.ndarray:
-    """
-    Freeze the graph using posterior means from the supplied training partition.
-
-    The model's own method temporarily switches to eval mode, encodes all
-    training rows in chunks, constructs one graph from their posterior means,
-    stores that graph, and restores the previous model mode.
-    """
-
-    X_train, _ = _validate_xy(X_training, name="graph-source training partition")
-
-    adjacency = model.freeze_graph_from_training_data(
-        torch.from_numpy(X_train),
-        batch_size=int(settings.graph_freeze_batch_size),
-    )
-
-    adjacency_np = adjacency.detach().cpu().numpy().copy()
-    expected_shape = (LATENT_DIM, LATENT_DIM)
-
-    if adjacency_np.shape != expected_shape:
-        raise RuntimeError(
-            f"Frozen graph shape must be {expected_shape}; got {adjacency_np.shape}."
-        )
-    if not np.isfinite(adjacency_np).all():
-        raise FloatingPointError("Frozen graph contains non-finite values.")
-    if not np.allclose(adjacency_np, adjacency_np.T, atol=1e-6):
-        raise RuntimeError("Frozen graph must be symmetric.")
-    if not np.allclose(np.diag(adjacency_np), 1.0, atol=1e-6):
-        raise RuntimeError("Frozen graph must contain unit self-loops.")
-
-    return adjacency_np
+    return {
+        key: value / n_observations
+        for key, value in tracked.items()
+    }
 
 
 @torch.no_grad()
-def predict_partition(
+def predict_array(
     model: DVAGraphGP,
     X: np.ndarray,
-    *,
-    settings: TrainingSettings,
+    device: torch.device,
     batch_size: Optional[int] = None,
 ) -> np.ndarray:
-    """
-    Predict with posterior means and a previously frozen training-derived graph.
-
-    Only genotype inputs are accepted; target labels cannot enter prediction.
-    """
-
-    X_array, _ = _validate_xy(X, name="prediction partition")
-
+    """Generate deterministic predictions using an already frozen graph."""
     if not model.has_frozen_graph:
         raise RuntimeError(
-            "Prediction requires a frozen graph from the relevant training partition."
+            "Prediction requires a graph frozen from the relevant training "
+            "partition. Validation/test samples must never build the graph."
         )
 
-    step = int(batch_size or settings.batch_size)
-    if step < 1:
-        raise ValueError("Prediction batch_size must be positive.")
+    if batch_size is None:
+        batch_size = int(project_config.BATCH_SIZE)
 
     model.eval()
     predictions: List[np.ndarray] = []
-    device = settings.resolved_device
 
-    for start in range(0, X_array.shape[0], step):
-        xb = torch.from_numpy(X_array[start:start + step]).to(
-            device=device,
+    for start in range(0, len(X), int(batch_size)):
+        x_batch = torch.as_tensor(
+            np.ascontiguousarray(X[start:start + int(batch_size)]),
             dtype=torch.float32,
-            non_blocking=True,
+            device=device,
         )
-        output = model(xb)
-        prediction = output["prediction"]
+        output = model(x_batch)
+        prediction = output["prediction"].detach().cpu().numpy().reshape(-1)
+        predictions.append(prediction)
 
-        if not torch.isfinite(prediction).all().item():
-            raise FloatingPointError("Non-finite prediction encountered.")
+    if not predictions:
+        raise ValueError("Cannot predict an empty input array.")
 
-        predictions.append(
-            prediction.detach().cpu().numpy().reshape(-1).astype(np.float64)
-        )
-
-    return np.concatenate(predictions)
+    return np.concatenate(predictions).astype(np.float32, copy=False)
 
 
-def calculate_original_scale_errors(
-    y_true: np.ndarray,
-    y_pred: np.ndarray,
-) -> Tuple[float, float]:
-    """Return MAE and MSE in the units supplied by the phenotype data."""
-
-    truth = np.asarray(y_true, dtype=np.float64).reshape(-1)
-    pred = np.asarray(y_pred, dtype=np.float64).reshape(-1)
-
-    if truth.shape != pred.shape:
-        raise ValueError(f"Shape mismatch: y_true={truth.shape}, y_pred={pred.shape}.")
-    if not np.isfinite(truth).all() or not np.isfinite(pred).all():
-        raise FloatingPointError("Non-finite values in validation metrics.")
-
-    residual = pred - truth
-    return float(np.mean(np.abs(residual))), float(np.mean(residual ** 2))
-
-
-# ---------------------------------------------------------------------------
-# 8. Fold specification validation (protocol-agnostic)
-# ---------------------------------------------------------------------------
-
-def _get_indices(spec: FoldSpecLike, name: str, n_samples: int) -> np.ndarray:
-    if not hasattr(spec, name):
-        raise AttributeError(f"Fold specification is missing {name!r}.")
-
-    indices = np.asarray(getattr(spec, name), dtype=np.int64)
-    if indices.ndim != 1 or indices.size == 0:
-        raise ValueError(f"{name} must be a non-empty 1D index array.")
-    if np.unique(indices).size != indices.size:
-        raise ValueError(f"{name} contains duplicate indices.")
-    if np.any(indices < 0) or np.any(indices >= n_samples):
-        raise IndexError(f"{name} contains indices outside [0, {n_samples}).")
-    return indices
-
-
-def validate_one_fold_spec(
-    spec: FoldSpecLike,
-    n_samples: int,
-    settings: TrainingSettings,
-) -> Dict[str, bool]:
-    """Check partition disjointness, containment, and optional full coverage."""
-
-    inner_train = set(_get_indices(spec, "inner_train_indices", n_samples).tolist())
-    inner_val = set(_get_indices(spec, "inner_validation_indices", n_samples).tolist())
-    outer_train = set(_get_indices(spec, "outer_train_indices", n_samples).tolist())
-    outer_test = set(_get_indices(spec, "outer_test_indices", n_samples).tolist())
-    all_indices = set(range(n_samples))
-
-    checks = {
-        "inner_train_validation_disjoint": not (inner_train & inner_val),
-        "outer_train_test_disjoint": not (outer_train & outer_test),
-        "inner_partitions_within_outer_train": (inner_train | inner_val).issubset(outer_train),
-        "inner_train_within_outer_train": inner_train.issubset(outer_train),
-        "inner_validation_within_outer_train": inner_val.issubset(outer_train),
-    }
-
-    if settings.require_inner_partition_complete:
-        checks["inner_union_equals_outer_train"] = (inner_train | inner_val) == outer_train
-
-    if settings.require_outer_partition_complete:
-        checks["outer_union_equals_dataset"] = (outer_train | outer_test) == all_indices
-
-    if not all(checks.values()):
-        failed = [name for name, passed in checks.items() if not passed]
-        raise RuntimeError(
-            f"Invalid fold partitions for repeat={spec.repeat}, fold={spec.fold}: {failed}"
-        )
-
-    return checks
-
-
-def validate_fold_collection(
-    fold_specs: Sequence[FoldSpecLike],
-    n_samples: int,
-    settings: TrainingSettings,
-) -> None:
-    """
-    Validate the supplied CV design without hard-coding 3 repeats, 10 folds,
-    or Wheat2000-specific partition sizes.
-
-    If expected seeds/fold count are provided in config.py, they are checked.
-    The exact-once outer-test coverage check is configurable for protocols
-    such as repeated K-fold versus repeated holdout.
-    """
-
-    if not fold_specs:
-        raise ValueError("No fold specifications were supplied.")
-
-    identities = []
-    groups: Dict[Tuple[int, int], List[FoldSpecLike]] = {}
-
-    for spec in fold_specs:
-        identity = (int(spec.repeat), int(spec.cv_seed), int(spec.fold))
-        identities.append(identity)
-        groups.setdefault((int(spec.repeat), int(spec.cv_seed)), []).append(spec)
-        validate_one_fold_spec(spec, n_samples, settings)
-
-    if len(identities) != len(set(identities)):
-        raise RuntimeError("Duplicate repeat/cv_seed/fold identities were supplied.")
-
-    if settings.expected_cv_seeds is not None:
-        expected_pairs = {
-            (repeat, int(seed))
-            for repeat, seed in enumerate(settings.expected_cv_seeds, start=1)
-        }
-        observed_pairs = set(groups)
-        if observed_pairs != expected_pairs:
-            raise RuntimeError(
-                f"CV repeat/seed identities differ from config. "
-                f"Expected={sorted(expected_pairs)}, observed={sorted(observed_pairs)}."
-            )
-
-    if settings.expected_folds_per_repeat is not None:
-        expected_count = int(settings.expected_folds_per_repeat)
-        for key, specs in groups.items():
-            fold_numbers = sorted(int(spec.fold) for spec in specs)
-            expected_numbers = list(range(1, expected_count + 1))
-            if fold_numbers != expected_numbers:
-                raise RuntimeError(
-                    f"Fold identities for repeat/seed {key} are {fold_numbers}; "
-                    f"expected {expected_numbers}."
-                )
-
-    if settings.require_each_sample_once_per_repeat:
-        for (repeat, seed), specs in groups.items():
-            test_counts = np.zeros(n_samples, dtype=np.int64)
-            for spec in specs:
-                test_idx = _get_indices(spec, "outer_test_indices", n_samples)
-                test_counts[test_idx] += 1
-            if not np.all(test_counts == 1):
-                raise RuntimeError(
-                    f"Outer-test coverage must be exactly once per sample "
-                    f"for repeat={repeat}, cv_seed={seed}."
-                )
-
-
-# ---------------------------------------------------------------------------
-# 9. Seed derivation and checkpointing
-# ---------------------------------------------------------------------------
-
-def _safe_name(value: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value)).strip("_") or "unnamed"
-
-
-def _checkpoint_path(
-    settings: TrainingSettings,
-    trait: str,
-    spec: FoldSpecLike,
-    stage: str,
-) -> Optional[Path]:
-    if settings.output_dir is None:
-        return None
-    return (
-        Path(settings.output_dir)
-        / "checkpoints"
-        / _safe_name(trait)
-        / f"repeat_{int(spec.repeat)}_seed_{int(spec.cv_seed)}_"
-          f"fold_{int(spec.fold)}_{stage}.pt"
-    )
-
-
-def _save_checkpoint(
+def validation_mae(
     model: DVAGraphGP,
-    path: Optional[Path],
-    metadata: Dict[str, Any],
-    settings: TrainingSettings,
-) -> Optional[str]:
-    if path is None:
-        raise ValueError("output_dir is required when checkpoint saving is enabled.")
+    X_inner_train: np.ndarray,
+    X_inner_validation: np.ndarray,
+    y_inner_validation: np.ndarray,
+    device: torch.device,
+) -> Tuple[float, float]:
+    """
+    Evaluate validation MAE after freezing a graph from inner-training data.
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and not settings.overwrite_existing:
-        raise FileExistsError(
-            f"Checkpoint exists and overwrite_existing=False: {path}"
+    Returns:
+        (MAE on the source-prepared phenotype scale, graph-reference-build time)
+    """
+    synchronize(device)
+    graph_start = time.perf_counter()
+
+    model.freeze_graph_from_training_data(
+        X_inner_train,
+        batch_size=256,
+    )
+    synchronize(device)
+    graph_build_seconds = time.perf_counter() - graph_start
+
+    validation_predictions = predict_array(
+        model,
+        X_inner_validation,
+        device,
+    )
+    observed = np.asarray(
+        y_inner_validation,
+        dtype=np.float64,
+    ).reshape(-1)
+    predicted = np.asarray(
+        validation_predictions,
+        dtype=np.float64,
+    ).reshape(-1)
+
+    if observed.shape != predicted.shape:
+        raise RuntimeError("Validation target and prediction shapes differ.")
+
+    mae = float(np.mean(np.abs(observed - predicted)))
+    if not math.isfinite(mae):
+        raise FloatingPointError("Inner-validation MAE is non-finite.")
+
+    return mae, float(graph_build_seconds)
+
+
+# =============================================================================
+# 3. INNER-VALIDATION EPOCH SELECTION
+# =============================================================================
+
+def select_epoch_on_inner_validation(
+    model: DVAGraphGP,
+    fold_data: FoldData,
+    seed: int,
+    device: torch.device,
+    max_epochs: Optional[int] = None,
+) -> Tuple[int, float, int, pd.DataFrame, float, float]:
+    """
+    Select the epoch using only inner-training and inner-validation samples.
+
+    Selection criterion:
+        minimum original-scale inner-validation MAE.
+
+    The earliest epoch is retained when a later epoch does not improve MAE by
+    at least EARLY_STOPPING_MIN_DELTA. The selected epoch count, rather than
+    the selection model's weights, is transferred to the fresh outer refit.
+    """
+    if max_epochs is None:
+        max_epochs = int(project_config.MAX_EPOCHS)
+    if int(max_epochs) < 1:
+        raise ValueError("max_epochs must be at least 1.")
+
+    seed_everything(seed)
+
+    loader = make_loader(
+        fold_data.X_inner_train,
+        fold_data.y_inner_train,
+        shuffle=project_config.SHUFFLE_INNER_TRAIN,
+        seed=seed,
+        device=device,
+    )
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=float(project_config.LEARNING_RATE),
+        weight_decay=float(project_config.WEIGHT_DECAY),
+    )
+
+    best_validation_mae = float("inf")
+    best_epoch = 0
+    epochs_without_improvement = 0
+    total_graph_build_seconds = 0.0
+    history_rows: List[Dict[str, object]] = []
+
+    synchronize(device)
+    selection_start = time.perf_counter()
+
+    for epoch in range(1, int(max_epochs) + 1):
+        synchronize(device)
+        epoch_start = time.perf_counter()
+
+        train_metrics = train_one_epoch(
+            model=model,
+            loader=loader,
+            optimizer=optimizer,
+            device=device,
         )
 
-    torch.save(
-        {
-            "model_state_dict": {
-                key: value.detach().cpu().clone()
-                for key, value in model.state_dict().items()
-            },
-            "input_dim": int(model.input_dim),
-            "metadata": metadata,
-        },
-        path,
-    )
-    return str(path)
-
-
-# ---------------------------------------------------------------------------
-# 10. Inner training and epoch selection
-# ---------------------------------------------------------------------------
-
-def select_epoch_on_locked_inner_validation(
-    X: np.ndarray,
-    y: np.ndarray,
-    trait: str,
-    spec: FoldSpecLike,
-    selection_seed: int,
-    *,
-    settings: TrainingSettings,
-    logger: logging.Logger,
-) -> InnerSelectionResult:
-    """
-    Train on inner-training rows and select epoch by inner-validation MAE.
-
-    After every epoch, the validation graph is rebuilt from posterior means
-    of inner-training genotypes only. Validation genotypes and labels are
-    excluded from graph construction. The selected model weights are not
-    transferred to the outer refit; only the selected epoch count is retained.
-    """
-
-    set_global_seed(selection_seed, settings)
-
-    inner_train_idx = _get_indices(spec, "inner_train_indices", len(X))
-    inner_val_idx = _get_indices(spec, "inner_validation_indices", len(X))
-
-    X_inner_train = X[inner_train_idx]
-    y_inner_train = y[inner_train_idx]
-    X_inner_val = X[inner_val_idx]
-    y_inner_val = y[inner_val_idx]
-
-    train_loader = make_data_loader(
-        X_inner_train,
-        y_inner_train,
-        settings=settings,
-        seed=selection_seed,
-        shuffle=True,
-    )
-
-    model = DVAGraphGP(input_dim=X.shape[1]).to(settings.resolved_device)
-    optimizer = make_optimizer(model, settings)
-
-    best_epoch = 0
-    best_mae = float("inf")
-    best_mse = float("inf")
-    stale_epochs = 0
-    history_rows: List[Dict[str, Any]] = []
-    best_checkpoint_path: Optional[str] = None
-
-    logger.info(
-        "Inner selection | trait=%s | repeat=%d | cv_seed=%d | fold=%d | "
-        "n_inner_train=%d | n_inner_validation=%d",
-        trait, spec.repeat, spec.cv_seed, spec.fold,
-        len(inner_train_idx), len(inner_val_idx),
-    )
-
-    for epoch in range(1, int(settings.max_epochs) + 1):
-        train_metrics = train_one_epoch(model, train_loader, optimizer, settings)
-
-        # One frozen graph from all inner-training posterior means, never val rows.
-        freeze_training_partition_graph(model, X_inner_train, settings)
-        val_pred = predict_partition(model, X_inner_val, settings=settings)
-        val_mae, val_mse = calculate_original_scale_errors(y_inner_val, val_pred)
+        val_mae, graph_build_seconds = validation_mae(
+            model=model,
+            X_inner_train=fold_data.X_inner_train,
+            X_inner_validation=fold_data.X_inner_validation,
+            y_inner_validation=fold_data.y_inner_validation,
+            device=device,
+        )
+        total_graph_build_seconds += graph_build_seconds
 
         improved = (
-            val_mae < best_mae - float(settings.early_stopping_min_delta)
+            val_mae
+            < best_validation_mae
+            - float(project_config.EARLY_STOPPING_MIN_DELTA)
         )
 
         if improved:
+            best_validation_mae = float(val_mae)
             best_epoch = int(epoch)
-            best_mae = float(val_mae)
-            best_mse = float(val_mse)
-            stale_epochs = 0
-
-            if settings.save_fold_checkpoints:
-                best_checkpoint_path = _save_checkpoint(
-                    model,
-                    _checkpoint_path(settings, trait, spec, "inner_best"),
-                    {
-                        "dataset": settings.dataset_name,
-                        "method": settings.method_name,
-                        "trait": trait,
-                        "stage": "inner_epoch_selection",
-                        "repeat": int(spec.repeat),
-                        "cv_seed": int(spec.cv_seed),
-                        "fold": int(spec.fold),
-                        "selection_seed": int(selection_seed),
-                        "selected_epoch": int(best_epoch),
-                        "validation_mae_original": float(best_mae),
-                        "validation_mse_original": float(best_mse),
-                        "graph_source": "inner_training_posterior_means_only",
-                    },
-                    settings,
-                )
+            epochs_without_improvement = 0
         else:
-            stale_epochs += 1
+            epochs_without_improvement += 1
 
-        history_rows.append({
-            "dataset": settings.dataset_name,
-            "method": settings.method_name,
-            "trait": trait,
-            "repeat": int(spec.repeat),
-            "cv_split_seed": int(spec.cv_seed),
-            "fold": int(spec.fold),
-            "inner_split_seed": int(spec.inner_split_seed),
-            "selection_seed": int(selection_seed),
-            "stage": "inner_epoch_selection",
-            "epoch": int(epoch),
-            "validation_MAE_original": float(val_mae),
-            "validation_MSE_original": float(val_mse),
-            "is_new_best": bool(improved),
-            "is_selected_epoch": False,
-            "epochs_without_improvement": int(stale_epochs),
-            "early_stop_triggered_after_epoch": False,
-            **train_metrics,
-        })
+        synchronize(device)
+        epoch_seconds = time.perf_counter() - epoch_start
 
-        if epoch == 1 or epoch % 10 == 0 or improved:
-            logger.info(
-                "Inner | %s | repeat=%d fold=%d | epoch=%03d | "
-                "val_MAE=%.6f | best_epoch=%d | best_MAE=%.6f",
-                trait, spec.repeat, spec.fold, epoch, val_mae, best_epoch, best_mae,
-            )
+        history_rows.append(
+            {
+                "epoch": int(epoch),
+                "train_total_loss": train_metrics["total_loss"],
+                "train_prediction_loss": train_metrics["prediction_loss"],
+                "train_reconstruction_loss": train_metrics[
+                    "reconstruction_loss"
+                ],
+                "train_kl_loss": train_metrics["kl_loss"],
+                "inner_validation_mae": float(val_mae),
+                "improved_best_mae": bool(improved),
+                "epochs_without_improvement": int(
+                    epochs_without_improvement
+                ),
+                "reference_graph_build_seconds": float(graph_build_seconds),
+                "epoch_seconds": float(epoch_seconds),
+                "selection_seed": int(seed),
+            }
+        )
 
         if (
-            epoch >= int(settings.min_epochs_before_stopping)
-            and stale_epochs >= int(settings.early_stopping_patience)
+            epoch >= int(project_config.MIN_EPOCHS_BEFORE_STOPPING)
+            and epochs_without_improvement
+            >= int(project_config.EARLY_STOPPING_PATIENCE)
         ):
-            history_rows[-1]["early_stop_triggered_after_epoch"] = True
-            logger.info(
-                "Early stopping | %s | repeat=%d fold=%d | epoch=%d",
-                trait, spec.repeat, spec.fold, epoch,
-            )
             break
 
-    if best_epoch < 1 or not np.isfinite(best_mae):
+    synchronize(device)
+    selection_seconds = time.perf_counter() - selection_start
+
+    if best_epoch < 1 or not math.isfinite(best_validation_mae):
         raise RuntimeError(
-            f"No valid epoch selected for trait={trait}, "
-            f"repeat={spec.repeat}, fold={spec.fold}."
+            "Inner-validation epoch selection did not produce a valid epoch."
         )
 
     history = pd.DataFrame(history_rows)
-    history["is_selected_epoch"] = history["epoch"].eq(best_epoch)
 
-    result = InnerSelectionResult(
-        selected_epoch=int(best_epoch),
-        best_validation_mae_original=float(best_mae),
-        best_validation_mse_original=float(best_mse),
-        epochs_completed=int(len(history)),
-        selection_seed=int(selection_seed),
-        history=history,
-        checkpoint_path=best_checkpoint_path,
+    return (
+        int(best_epoch),
+        float(best_validation_mae),
+        int(len(history_rows)),
+        history,
+        float(selection_seconds),
+        float(total_graph_build_seconds),
     )
 
-    del model, optimizer, train_loader
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
 
-    return result
+# =============================================================================
+# 4. FRESH OUTER-TRAINING REFIT
+# =============================================================================
 
-
-# ---------------------------------------------------------------------------
-# 11. Fresh outer-training refit and held-out prediction
-# ---------------------------------------------------------------------------
-
-def refit_on_outer_train_and_predict(
-    X: np.ndarray,
-    y: np.ndarray,
-    sample_ids: np.ndarray,
-    trait: str,
-    spec: FoldSpecLike,
+def refit_on_outer_training(
+    model: DVAGraphGP,
+    fold_data: FoldData,
     selected_epoch: int,
-    refit_seed: int,
-    *,
-    settings: TrainingSettings,
-    logger: logging.Logger,
-) -> OuterRefitResult:
+    seed: int,
+    device: torch.device,
+) -> Tuple[pd.DataFrame, float]:
     """
-    Freshly initialize and fit on outer-training rows, then predict outer-test.
+    Train a fresh model on all outer-training samples for selected_epoch epochs.
 
-    Outer-test phenotypes are not sliced/read until after prediction is complete.
-    The final frozen graph is constructed from outer-training posterior means.
+    No outer-test labels or predictions are used for optimization or model
+    selection. The model is freshly initialized using the locked refit seed.
     """
+    if int(selected_epoch) < 1:
+        raise ValueError("selected_epoch must be at least 1.")
 
-    if selected_epoch < 1:
-        raise ValueError("selected_epoch must be >= 1.")
+    seed_everything(seed)
 
-    set_global_seed(refit_seed, settings)
-
-    outer_train_idx = _get_indices(spec, "outer_train_indices", len(X))
-    outer_test_idx = _get_indices(spec, "outer_test_indices", len(X))
-
-    X_outer_train = X[outer_train_idx]
-    y_outer_train = y[outer_train_idx]
-    X_outer_test = X[outer_test_idx]
-
-    train_loader = make_data_loader(
-        X_outer_train,
-        y_outer_train,
-        settings=settings,
-        seed=refit_seed,
-        shuffle=True,
+    loader = make_loader(
+        fold_data.X_outer_train,
+        fold_data.y_outer_train,
+        shuffle=project_config.SHUFFLE_OUTER_TRAIN,
+        seed=seed,
+        device=device,
     )
 
-    # A new model is initialized; inner-selection weights are not reused.
-    model = DVAGraphGP(input_dim=X.shape[1]).to(settings.resolved_device)
-    optimizer = make_optimizer(model, settings)
-
-    parameter_count = int(
-        sum(p.numel() for p in model.parameters() if p.requires_grad)
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=float(project_config.LEARNING_RATE),
+        weight_decay=float(project_config.WEIGHT_DECAY),
     )
 
-    history_rows: List[Dict[str, Any]] = []
+    history_rows: List[Dict[str, object]] = []
 
-    logger.info(
-        "Outer refit | trait=%s | repeat=%d | cv_seed=%d | fold=%d | "
-        "n_outer_train=%d | selected_epoch=%d",
-        trait, spec.repeat, spec.cv_seed, spec.fold,
-        len(outer_train_idx), selected_epoch,
-    )
+    synchronize(device)
+    refit_start = time.perf_counter()
 
     for epoch in range(1, int(selected_epoch) + 1):
-        train_metrics = train_one_epoch(model, train_loader, optimizer, settings)
-        history_rows.append({
-            "dataset": settings.dataset_name,
-            "method": settings.method_name,
-            "trait": trait,
-            "repeat": int(spec.repeat),
-            "cv_split_seed": int(spec.cv_seed),
-            "fold": int(spec.fold),
-            "inner_split_seed": int(spec.inner_split_seed),
-            "refit_seed": int(refit_seed),
-            "stage": "final_outer_train_refit",
-            "epoch": int(epoch),
-            "selected_epoch_for_refit": int(selected_epoch),
-            **train_metrics,
-        })
+        synchronize(device)
+        epoch_start = time.perf_counter()
 
-        if epoch == 1 or epoch % 10 == 0 or epoch == selected_epoch:
-            logger.info(
-                "Refit | %s | repeat=%d fold=%d | epoch=%03d/%03d | loss=%.6f",
-                trait, spec.repeat, spec.fold, epoch, selected_epoch,
-                train_metrics["total_loss"],
-            )
-
-    # Final graph uses all outer-training posterior means only.
-    final_adjacency = freeze_training_partition_graph(
-        model, X_outer_train, settings
-    )
-
-    # No outer-test target has been supplied to prediction or graph construction.
-    y_pred = predict_partition(
-        model,
-        X_outer_test,
-        settings=settings,
-    )
-
-    # Access held-out labels only after the prediction has been completed.
-    y_true = np.asarray(y[outer_test_idx], dtype=np.float64).copy()
-
-    if y_true.shape != y_pred.shape:
-        raise RuntimeError(
-            f"Outer-test shape mismatch: y_true={y_true.shape}, y_pred={y_pred.shape}."
+        train_metrics = train_one_epoch(
+            model=model,
+            loader=loader,
+            optimizer=optimizer,
+            device=device,
         )
-    if not np.isfinite(y_true).all() or not np.isfinite(y_pred).all():
-        raise FloatingPointError("Non-finite outer-test values.")
 
-    checkpoint_path: Optional[str] = None
-    if settings.save_fold_checkpoints:
-        checkpoint_path = _save_checkpoint(
-            model,
-            _checkpoint_path(settings, trait, spec, "outer_final"),
+        synchronize(device)
+        epoch_seconds = time.perf_counter() - epoch_start
+
+        history_rows.append(
             {
-                "dataset": settings.dataset_name,
-                "method": settings.method_name,
-                "trait": trait,
-                "stage": "final_outer_train_refit",
-                "repeat": int(spec.repeat),
-                "cv_seed": int(spec.cv_seed),
-                "fold": int(spec.fold),
-                "refit_seed": int(refit_seed),
-                "selected_epoch": int(selected_epoch),
-                "input_dim": int(X.shape[1]),
-                "graph_source": "outer_training_posterior_means_only",
-                "genotype_preprocessing_in_train": "none",
-                "phenotype_scaling_in_train": "none",
-            },
-            settings,
+                "epoch": int(epoch),
+                "train_total_loss": train_metrics["total_loss"],
+                "train_prediction_loss": train_metrics["prediction_loss"],
+                "train_reconstruction_loss": train_metrics[
+                    "reconstruction_loss"
+                ],
+                "train_kl_loss": train_metrics["kl_loss"],
+                "epoch_seconds": float(epoch_seconds),
+                "refit_seed": int(seed),
+            }
         )
 
-    result = OuterRefitResult(
-        y_true_original=y_true,
-        y_pred_original=y_pred,
-        test_indices=outer_test_idx.copy(),
-        test_sample_ids=np.asarray(sample_ids)[outer_test_idx].astype(str),
-        history=pd.DataFrame(history_rows),
-        final_adjacency=final_adjacency,
-        trainable_parameters=parameter_count,
-        refit_seed=int(refit_seed),
-        checkpoint_path=checkpoint_path,
+    synchronize(device)
+    refit_seconds = time.perf_counter() - refit_start
+
+    return pd.DataFrame(history_rows), float(refit_seconds)
+
+
+# =============================================================================
+# 5. MODEL COMPLEXITY AND RESOURCE PROFILING
+# =============================================================================
+
+def count_inference_active_parameters(model: DVAGraphGP) -> int:
+    """
+    Count parameters used by deterministic prediction.
+
+    The VAE decoder is excluded because model.eval() skips reconstruction.
+    The posterior log-variance head is also excluded because inference uses mu.
+    """
+    excluded_modules = (
+        model.vae.decoder_fc1,
+        model.vae.decoder_fc2,
+        model.vae.decoder_fc3,
+        model.vae.fc_logvar,
+    )
+    excluded_ids = {
+        id(parameter)
+        for module in excluded_modules
+        for parameter in module.parameters()
+    }
+
+    return sum(
+        parameter.numel()
+        for parameter in model.parameters()
+        if parameter.requires_grad and id(parameter) not in excluded_ids
     )
 
-    del model, optimizer, train_loader
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
 
-    return result
+def estimate_prediction_flops_per_sample() -> Dict[str, object]:
+    """
+    Estimate deterministic prediction-path FLOPs for batch size one.
+
+    Convention:
+        one multiply-add = two FLOPs.
+
+    Included:
+        input projection, three Conv1D branches, 1x1 fusion convolution,
+        posterior-mean head, two Chebyshev matrix multiplications,
+        graph projection, regression fusion and output layer.
+
+    Excluded according to config.py:
+        decoder, reconstruction/KL, graph construction and data transfer.
+    Elementwise activation, LayerNorm, max-pooling and elementwise graph
+    arithmetic are also excluded from this MAC-based estimate. The counting
+    convention is stored with the result to prevent false precision.
+    """
+    cfg = project_config.MODEL_CONFIG
+    input_dim = int(cfg.input_dim)
+    projection_dim = int(cfg.initial_projection_dim)
+    pooled_length = int(cfg.pooled_length)
+    branch_channels = int(cfg.branch_channels)
+    fusion_channels = int(cfg.fusion_channels)
+    latent_dim = int(cfg.latent_dim)
+    n_branches = len(cfg.dilation_rates)
+
+    multiplier = int(project_config.MAC_TO_FLOP_MULTIPLIER)
+
+    components = {
+        "input_projection": (
+            multiplier * input_dim * projection_dim
+        ),
+        "dilated_conv_branches": sum(
+            multiplier
+            * 1
+            * branch_channels
+            * int(kernel_size)
+            * pooled_length
+            for kernel_size in cfg.branch_kernel_sizes
+        ),
+        "fusion_1x1_convolution": (
+            multiplier
+            * n_branches
+            * branch_channels
+            * fusion_channels
+            * pooled_length
+        ),
+        "posterior_mean_head": (
+            multiplier
+            * fusion_channels
+            * pooled_length
+            * latent_dim
+        ),
+        "chebyshev_graph_propagation": (
+            multiplier * 2 * latent_dim * latent_dim
+        ),
+        "graph_linear_projection": (
+            multiplier * latent_dim * latent_dim
+        ),
+        "regression_fusion": (
+            multiplier
+            * int(cfg.regression_input_dim)
+            * int(cfg.regression_fusion_dim)
+        ),
+        "regression_output": (
+            multiplier
+            * int(cfg.regression_fusion_dim)
+            * 1
+        ),
+    }
+
+    total_flops = int(sum(components.values()))
+
+    return {
+        "flops_per_sample": total_flops,
+        "gflops_per_sample": float(total_flops / 1e9),
+        "mac_to_flop_multiplier": multiplier,
+        "counting_convention": (
+            "MAC-based analytical estimate; one multiply-add = two FLOPs"
+        ),
+        "included_components": list(components.keys()),
+        "excluded_components": [
+            "decoder",
+            "reconstruction_loss",
+            "KL_loss",
+            "adaptive_graph_construction",
+            "data_loading_and_transfer",
+            "elementwise_activations",
+            "LayerNorm",
+            "max_pooling",
+            "elementwise_graph_arithmetic",
+        ],
+        "component_flops": components,
+    }
 
 
-# ---------------------------------------------------------------------------
-# 12. One fold and complete multi-trait CV
-# ---------------------------------------------------------------------------
+class PeakRSSMonitor:
+    """Sample the current process RSS to estimate peak system-RAM use."""
 
-def run_one_fold(
-    X: np.ndarray,
-    y: np.ndarray,
-    sample_ids: np.ndarray,
+    def __init__(self, interval_seconds: float) -> None:
+        try:
+            import psutil
+        except ImportError as exc:
+            raise RuntimeError(
+                "psutil is required for the configured peak-RAM benchmark. "
+                "Install it with: pip install psutil"
+            ) from exc
+
+        self._psutil = psutil
+        self._process = psutil.Process(os.getpid())
+        self._interval = float(interval_seconds)
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self.peak_rss_bytes = int(self._process.memory_info().rss)
+
+    def _sample(self) -> None:
+        try:
+            rss = int(self._process.memory_info().rss)
+            self.peak_rss_bytes = max(self.peak_rss_bytes, rss)
+        except self._psutil.Error:
+            pass
+
+    def _run(self) -> None:
+        while not self._stop_event.wait(self._interval):
+            self._sample()
+
+    def start(self) -> None:
+        self._sample()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="dvagraph-rss-monitor",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> float:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join()
+        self._sample()
+        return float(self.peak_rss_bytes / (1024 ** 3))
+
+
+def reset_gpu_peak_memory(device: torch.device) -> None:
+    if device.type == "cuda":
+        synchronize(device)
+        torch.cuda.reset_peak_memory_stats(device)
+
+
+def read_gpu_peak_memory(device: torch.device) -> Dict[str, Optional[float]]:
+    """Return peak allocated and reserved CUDA memory in GiB."""
+    if device.type != "cuda":
+        return {
+            "peak_gpu_allocated_gb": None,
+            "peak_gpu_reserved_gb": None,
+        }
+
+    synchronize(device)
+    return {
+        "peak_gpu_allocated_gb": float(
+            torch.cuda.max_memory_allocated(device) / (1024 ** 3)
+        ),
+        "peak_gpu_reserved_gb": float(
+            torch.cuda.max_memory_reserved(device) / (1024 ** 3)
+        ),
+    }
+
+
+def benchmark_batch1_inference(
+    model: DVAGraphGP,
+    reference_sample: np.ndarray,
+    device: torch.device,
+) -> Dict[str, float]:
+    """
+    Measure model-only and end-to-end batch-1 latency after graph freezing.
+
+    Model-only latency uses a tensor already resident on the target device.
+    End-to-end latency includes NumPy-to-device conversion and prediction
+    transfer back to CPU. Both are measured after warm-up.
+    """
+    model.eval()
+    sample_np = np.ascontiguousarray(
+        reference_sample.reshape(1, -1),
+        dtype=np.float32,
+    )
+    sample_device = torch.as_tensor(
+        sample_np,
+        dtype=torch.float32,
+        device=device,
+    )
+
+    warmups = int(project_config.BATCH1_WARMUP_REPETITIONS)
+    model_repetitions = int(
+        project_config.BATCH1_MODEL_FORWARD_REPETITIONS
+    )
+    end_to_end_repetitions = int(
+        project_config.BATCH1_END_TO_END_REPETITIONS
+    )
+
+    with torch.no_grad():
+        for _ in range(warmups):
+            _ = model(sample_device)
+        synchronize(device)
+
+        model_times_ms: List[float] = []
+        for _ in range(model_repetitions):
+            synchronize(device)
+            start = time.perf_counter()
+            output = model(sample_device)
+            synchronize(device)
+            elapsed = time.perf_counter() - start
+            _ = output["prediction"]
+            model_times_ms.append(elapsed * 1000.0)
+
+        end_to_end_times_ms: List[float] = []
+        for _ in range(end_to_end_repetitions):
+            synchronize(device)
+            start = time.perf_counter()
+            current = torch.as_tensor(
+                sample_np,
+                dtype=torch.float32,
+                device=device,
+            )
+            output = model(current)
+            _ = output["prediction"].detach().cpu().numpy()
+            synchronize(device)
+            elapsed = time.perf_counter() - start
+            end_to_end_times_ms.append(elapsed * 1000.0)
+
+    return {
+        "model_forward_batch1_mean_ms_per_sample": float(
+            np.mean(model_times_ms)
+        ),
+        "model_forward_batch1_median_ms_per_sample": float(
+            np.median(model_times_ms)
+        ),
+        "model_forward_batch1_p95_ms_per_sample": float(
+            np.percentile(model_times_ms, 95)
+        ),
+        "end_to_end_batch1_mean_ms_per_sample": float(
+            np.mean(end_to_end_times_ms)
+        ),
+        "end_to_end_batch1_median_ms_per_sample": float(
+            np.median(end_to_end_times_ms)
+        ),
+        "end_to_end_batch1_p95_ms_per_sample": float(
+            np.percentile(end_to_end_times_ms, 95)
+        ),
+        "model_forward_repetitions": int(model_repetitions),
+        "end_to_end_repetitions": int(end_to_end_repetitions),
+        "warmup_repetitions": int(warmups),
+    }
+
+
+# =============================================================================
+# 6. OUTPUT, LOGGING AND HARDWARE METADATA
+# =============================================================================
+
+def write_json(path: Path, payload: Dict[str, object]) -> None:
+    """Write JSON atomically to avoid a partially written manifest."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    with temporary_path.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, ensure_ascii=False, default=str)
+        handle.write("\n")
+    temporary_path.replace(path)
+
+
+def append_csv(path: Path, row: Dict[str, object]) -> None:
+    """Append one record atomically while preserving the existing row history."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new_frame = pd.DataFrame([row])
+
+    if path.exists():
+        existing = pd.read_csv(path, encoding="utf-8-sig")
+        frame = pd.concat([existing, new_frame], ignore_index=True)
+    else:
+        frame = new_frame
+
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    try:
+        frame.to_csv(
+            temporary_path,
+            index=False,
+            encoding="utf-8-sig",
+        )
+        temporary_path.replace(path)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+
+def make_logger(log_path: Path) -> logging.Logger:
+    logger = logging.getLogger("dvagraph_train")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    logger.propagate = False
+
+    formatter = logging.Formatter(
+        "%(asctime)s | %(levelname)s | %(message)s"
+    )
+
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+    file_handler = logging.FileHandler(
+        log_path,
+        mode="a",
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+
+    logger.addHandler(stream_handler)
+    logger.addHandler(file_handler)
+    return logger
+
+
+def hardware_metadata(device: torch.device) -> Dict[str, object]:
+    """Capture hardware/software context for reproducible resource reporting."""
+    metadata: Dict[str, object] = {
+        "python_version": platform.python_version(),
+        "platform": platform.platform(),
+        "pytorch_version": torch.__version__,
+        "numpy_version": np.__version__,
+        "pandas_version": pd.__version__,
+        "device": str(device),
+        "cuda_available": bool(torch.cuda.is_available()),
+        "cuda_version": torch.version.cuda,
+        "cpu_logical_count": os.cpu_count(),
+    }
+
+    try:
+        import psutil
+        memory = psutil.virtual_memory()
+        metadata["system_ram_total_gb"] = float(
+            memory.total / (1024 ** 3)
+        )
+        metadata["cpu_physical_count"] = psutil.cpu_count(logical=False)
+    except ImportError:
+        metadata["system_ram_total_gb"] = None
+        metadata["cpu_physical_count"] = None
+
+    if device.type == "cuda":
+        properties = torch.cuda.get_device_properties(device)
+        metadata["gpu_name"] = properties.name
+        metadata["gpu_total_memory_gb"] = float(
+            properties.total_memory / (1024 ** 3)
+        )
+    else:
+        metadata["gpu_name"] = None
+        metadata["gpu_total_memory_gb"] = None
+
+    return metadata
+
+
+def prepare_output_directories(output_root: Path) -> Dict[str, Path]:
+    """Create configured output folders without silently overwriting results."""
+    if output_root.exists() and any(output_root.iterdir()):
+        if not project_config.OVERWRITE_EXISTING:
+            raise FileExistsError(
+                "The output directory already contains files: {0}. "
+                "To protect previous results, this run will not overwrite them. "
+                "Set a new DVAGRAPH_GP_RESULTS_ROOT or change RUN_NAME."
+                .format(output_root)
+            )
+
+    output_root.mkdir(parents=True, exist_ok=True)
+    directories: Dict[str, Path] = {}
+
+    for name in project_config.RESULTS_SUBDIRECTORIES:
+        path = output_root / name
+        path.mkdir(parents=True, exist_ok=True)
+        directories[name] = path
+
+    return directories
+
+
+def model_parameter_report(model: DVAGraphGP) -> Dict[str, object]:
+    """Calculate actual parameter counts from the instantiated architecture."""
+    total_parameters = int(count_trainable_parameters(model))
+    inference_parameters = int(count_inference_active_parameters(model))
+    reference_millions = float(
+        project_config.PUBLISHED_WHEAT_PARAMETER_COUNT_MILLIONS
+    )
+    actual_millions = total_parameters / 1e6
+    difference_millions = actual_millions - reference_millions
+    difference_percent = (
+        100.0 * difference_millions / reference_millions
+        if reference_millions
+        else None
+    )
+
+    return {
+        "total_trainable_parameters": total_parameters,
+        "inference_active_parameters": inference_parameters,
+        "total_trainable_parameters_millions": actual_millions,
+        "reference_manuscript_parameters_millions": reference_millions,
+        "difference_from_reference_millions": difference_millions,
+        "difference_from_reference_percent": difference_percent,
+        "parameter_count_reconciliation_required": bool(
+            project_config.PARAMETER_COUNT_RECONCILIATION_REQUIRED
+        ),
+    }
+
+
+# =============================================================================
+# 7. ONE OUTER FOLD
+# =============================================================================
+
+def run_one_outer_fold(
+    data: Wheat2000DataModule,
     trait: str,
-    spec: FoldSpecLike,
-    *,
-    settings: TrainingSettings,
+    repeat: int,
+    cv_split_seed: int,
+    fold: int,
+    device: torch.device,
+    directories: Dict[str, Path],
     logger: logging.Logger,
-) -> FoldTrainingResult:
-    """Run inner epoch selection and independent outer refitting for one fold."""
+) -> Tuple[Dict[str, object], Dict[str, object]]:
+    """Run inner selection, fresh outer refit, and outer-test prediction export."""
+    fold_wall_start = time.perf_counter()
+    selection_seed, refit_seed = derived_fold_seeds(cv_split_seed, fold)
 
-    partition_audit = validate_one_fold_spec(spec, len(X), settings)
-    selection_seed, refit_seed = derive_stage_seeds(spec, settings)
-
-    selection = select_epoch_on_locked_inner_validation(
-        X, y, trait, spec, selection_seed,
-        settings=settings,
-        logger=logger,
+    rss_monitor = PeakRSSMonitor(
+        project_config.RSS_MONITOR_INTERVAL_SECONDS
     )
+    rss_monitor.start()
+    try:
 
-    refit = refit_on_outer_train_and_predict(
-        X, y, sample_ids, trait, spec,
-        selection.selected_epoch,
-        refit_seed,
-        settings=settings,
-        logger=logger,
-    )
+        if device.type == "cuda":
+            reset_gpu_peak_memory(device)
 
-    return FoldTrainingResult(
-        dataset=settings.dataset_name,
-        method=settings.method_name,
-        trait=trait,
-        repeat=int(spec.repeat),
-        cv_seed=int(spec.cv_seed),
-        fold=int(spec.fold),
-        inner_split_seed=int(spec.inner_split_seed),
-        selection_seed=int(selection_seed),
-        refit_seed=int(refit_seed),
-        selected_epoch=int(selection.selected_epoch),
-        inner_epochs_completed=int(selection.epochs_completed),
-        best_inner_validation_mae_original=float(
-            selection.best_validation_mae_original
-        ),
-        best_inner_validation_mse_original=float(
-            selection.best_validation_mse_original
-        ),
-        inner_history=selection.history,
-        outer_history=refit.history,
-        test_indices=refit.test_indices,
-        test_sample_ids=refit.test_sample_ids,
-        y_true_original=refit.y_true_original,
-        y_pred_original=refit.y_pred_original,
-        final_adjacency=refit.final_adjacency,
-        trainable_parameters=refit.trainable_parameters,
-        partition_audit=partition_audit,
-        inner_checkpoint_path=selection.checkpoint_path,
-        outer_checkpoint_path=refit.checkpoint_path,
-    )
-
-
-def run_cross_validation(
-    X: np.ndarray,
-    sample_ids: Optional[Sequence[Any]],
-    phenotype_data: Mapping[str, np.ndarray],
-    fold_specs: Sequence[FoldSpecLike],
-    *,
-    traits: Optional[Sequence[str]] = None,
-    settings: Optional[TrainingSettings] = None,
-    logger: Optional[logging.Logger] = None,
-) -> List[FoldTrainingResult]:
-    """
-    Run the same training engine across any compatible dataset and CV protocol.
-
-    Parameters
-    ----------
-    X:
-        Already-prepared genotype/features matrix [n_samples, n_features].
-        No preprocessing is applied here.
-    sample_ids:
-        IDs aligned row-for-row with X. If None, integer row IDs are generated.
-    phenotype_data:
-        Mapping from trait name to original-scale target vector.
-    fold_specs:
-        Fold specifications supplied by data.py. This function never generates
-        or changes train/validation/test partitions.
-    traits:
-        Traits to run. Defaults to all keys in phenotype_data.
-    settings:
-        Experiment-specific TrainingSettings, normally created from config.py.
-    logger:
-        Optional experiment logger.
-
-    Returns
-    -------
-    List[FoldTrainingResult]
-        One result for every requested trait x supplied fold specification.
-    """
-
-    settings = settings or TrainingSettings()
-    validate_training_settings(settings)
-    validate_model_contract()
-
-    X_array, _ = _validate_xy(X, name="complete prepared feature matrix")
-    n_samples = X_array.shape[0]
-
-    if sample_ids is None:
-        sample_id_array = np.arange(n_samples).astype(str)
-    else:
-        sample_id_array = np.asarray(sample_ids).astype(str)
-        if sample_id_array.ndim != 1 or len(sample_id_array) != n_samples:
-            raise ValueError(
-                "sample_ids must be a 1D array aligned with the feature matrix."
-            )
-        if len(np.unique(sample_id_array)) != len(sample_id_array):
-            raise ValueError("sample_ids must be unique.")
-
-    if traits is None:
-        traits = list(phenotype_data.keys())
-    else:
-        traits = list(traits)
-
-    if not traits:
-        raise ValueError("No traits were supplied.")
-
-    missing = [trait for trait in traits if trait not in phenotype_data]
-    if missing:
-        raise KeyError(f"Missing phenotype vectors for traits: {missing}")
-
-    checked_y: Dict[str, np.ndarray] = {}
-    for trait in traits:
-        y = np.asarray(phenotype_data[trait], dtype=np.float64).reshape(-1)
-        if y.shape[0] != n_samples:
-            raise ValueError(
-                f"Trait {trait!r} has {len(y)} targets; expected {n_samples}."
-            )
-        if not np.isfinite(y).all():
-            raise ValueError(
-                f"Trait {trait!r} has missing/non-finite values. "
-                "train.py does not impute or remove samples."
-            )
-        checked_y[trait] = y
-
-    validate_fold_collection(
-        fold_specs,
-        n_samples=n_samples,
-        settings=settings,
-    )
-
-    if logger is None:
-        logger = logging.getLogger("DVAGraph-GP.train")
-        if not logger.handlers:
-            handler = logging.StreamHandler()
-            handler.setFormatter(
-                logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
-            )
-            logger.addHandler(handler)
-        logger.setLevel(logging.INFO)
-
-    ordered_specs = sorted(
-        fold_specs,
-        key=lambda s: (int(s.repeat), int(s.cv_seed), int(s.fold)),
-    )
-
-    logger.info("=" * 76)
-    logger.info("DVAGraph-GP reusable training engine")
-    logger.info("Dataset: %s | Method: %s", settings.dataset_name, settings.method_name)
-    logger.info("Prepared feature matrix: %s", X_array.shape)
-    logger.info("Traits: %s", list(traits))
-    logger.info("CV fold specifications supplied by data.py: %d", len(ordered_specs))
-    logger.info("Device: %s", settings.resolved_device)
-    logger.info("Batch size: %d | Max epochs: %d", settings.batch_size, settings.max_epochs)
-    logger.info("Optimizer: %s | Learning rate: %g", settings.optimizer_name, settings.learning_rate)
-    logger.info("Genotype preprocessing in train.py: NONE")
-    logger.info("Phenotype scaling in train.py: NONE")
-    logger.info("Graph EMA: NONE")
-    logger.info("=" * 76)
-
-    all_results: List[FoldTrainingResult] = []
-
-    for trait in traits:
-        logger.info("")
-        logger.info("#" * 76)
-        logger.info("Starting trait: %s", trait)
-        logger.info("#" * 76)
-
-        for spec in ordered_specs:
-            result = run_one_fold(
-                X_array,
-                checked_y[trait],
-                sample_id_array,
-                trait,
-                spec,
-                settings=settings,
-                logger=logger,
-            )
-            all_results.append(result)
-
-            logger.info(
-                "Fold complete | trait=%s | repeat=%d | cv_seed=%d | fold=%d | "
-                "selected_epoch=%d | inner_val_MAE=%.6f | n_test=%d",
-                trait,
-                result.repeat,
-                result.cv_seed,
-                result.fold,
-                result.selected_epoch,
-                result.best_inner_validation_mae_original,
-                len(result.y_true_original),
-            )
-
-    expected_results = len(traits) * len(ordered_specs)
-    if len(all_results) != expected_results:
-        raise RuntimeError(
-            f"Expected {expected_results} fold results, received {len(all_results)}."
+        fold_data = data.get_fold(
+            trait=trait,
+            repeat=repeat,
+            cv_split_seed=cv_split_seed,
+            fold=fold,
         )
 
-    logger.info(
-        "Training complete: %d trait-fold evaluations.",
-        len(all_results),
+        # --------------------- Inner-training model selection ------------------
+        seed_everything(selection_seed)
+        selection_model = DVAGraphGP().to(device)
+        parameter_report = model_parameter_report(selection_model)
+        flops_report = estimate_prediction_flops_per_sample()
+
+        if (
+            project_config.PARAMETER_COUNT_RECONCILIATION_REQUIRED
+            and abs(
+                parameter_report["difference_from_reference_millions"]
+            ) > 0.01
+        ):
+            logger.warning(
+                "Parameter-count reconciliation required: instantiated model "
+                "has %.6f M trainable parameters, whereas config.py records "
+                "%.6f M in the manuscript reference. The measured count will "
+                "be reported; it will not be overwritten.",
+                parameter_report["total_trainable_parameters_millions"],
+                parameter_report["reference_manuscript_parameters_millions"],
+            )
+
+        logger.info(
+            "START | trait=%s repeat=%d seed=%d fold=%d | selection_seed=%d "
+            "refit_seed=%d | device=%s",
+            trait, repeat, cv_split_seed, fold,
+            selection_seed, refit_seed, device,
+        )
+
+        (
+            selected_epoch,
+            best_inner_validation_mae,
+            selection_stop_epoch,
+            selection_history,
+            inner_selection_seconds,
+            inner_graph_build_seconds,
+        ) = select_epoch_on_inner_validation(
+            model=selection_model,
+            fold_data=fold_data,
+            seed=selection_seed,
+            device=device,
+        )
+
+        selection_history_path = (
+            directories["training_history"]
+            / "selection_{0}_r{1}_s{2}_f{3}.csv".format(
+                trait, repeat, cv_split_seed, fold
+            )
+        )
+        selection_history.to_csv(
+            selection_history_path,
+            index=False,
+            encoding="utf-8-sig",
+        )
+
+        del selection_model
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        # -------------------------- Fresh outer refit ---------------------------
+        seed_everything(refit_seed)
+        refit_model = DVAGraphGP().to(device)
+
+        refit_history, outer_refit_training_seconds = (
+            refit_on_outer_training(
+                model=refit_model,
+                fold_data=fold_data,
+                selected_epoch=selected_epoch,
+                seed=refit_seed,
+                device=device,
+            )
+        )
+
+        refit_history_path = (
+            directories["training_history"]
+            / "refit_{0}_r{1}_s{2}_f{3}.csv".format(
+                trait, repeat, cv_split_seed, fold
+            )
+        )
+        refit_history.to_csv(
+            refit_history_path,
+            index=False,
+            encoding="utf-8-sig",
+        )
+
+        # Build the deterministic outer graph from complete outer-training data.
+        # The outer-test set is not passed to this operation.
+        synchronize(device)
+        outer_graph_start = time.perf_counter()
+        refit_model.freeze_graph_from_training_data(
+            fold_data.X_outer_train,
+            batch_size=256,
+        )
+        synchronize(device)
+        outer_graph_build_seconds = time.perf_counter() - outer_graph_start
+
+        refit_model.eval()
+
+        # Capture training-phase peak GPU memory before inference profiling.
+        training_gpu_memory = read_gpu_peak_memory(device)
+
+        # -------------------- Outer-test inference profiling -------------------
+        inference_latency = benchmark_batch1_inference(
+            model=refit_model,
+            reference_sample=fold_data.X_outer_train[0],
+            device=device,
+        )
+
+        if device.type == "cuda":
+            reset_gpu_peak_memory(device)
+
+        # Generate predictions only after all model-development decisions.
+        # No predictive performance metric is calculated in train.py.
+        outer_test_predictions = predict_array(
+            model=refit_model,
+            X=fold_data.X_outer_test,
+            device=device,
+            batch_size=int(project_config.BATCH_SIZE),
+        )
+
+        inference_gpu_memory = read_gpu_peak_memory(device)
+
+        prediction_frame = pd.DataFrame(
+            {
+                "dataset": project_config.DATASET_NAME,
+                "trait": trait,
+                "repeat": int(repeat),
+                "cv_split_seed": int(cv_split_seed),
+                "fold": int(fold),
+                "sample_index": fold_data.outer_test_indices.astype(np.int64),
+                "sample_id": fold_data.outer_test_sample_ids.astype(str),
+                "y_true": np.asarray(
+                    fold_data.y_outer_test
+                ).reshape(-1).astype(np.float32),
+                "y_pred": outer_test_predictions.astype(np.float32),
+                "selected_epoch": int(selected_epoch),
+                "selection_seed": int(selection_seed),
+                "refit_seed": int(refit_seed),
+            }
+        )
+
+        prediction_path = (
+            directories["predictions"]
+            / "outer_test_{0}_r{1}_s{2}_f{3}.csv".format(
+                trait, repeat, cv_split_seed, fold
+            )
+        )
+        prediction_frame.to_csv(
+            prediction_path,
+            index=False,
+            encoding="utf-8-sig",
+        )
+
+        # ----------------------------- Fold records ----------------------------
+        total_training_seconds = (
+            inner_selection_seconds
+            + outer_refit_training_seconds
+            + outer_graph_build_seconds
+        )
+
+        outer_fold_wall_seconds = time.perf_counter() - fold_wall_start
+        peak_process_rss_gb = rss_monitor.stop()
+
+        training_gpu_allocated = training_gpu_memory[
+            "peak_gpu_allocated_gb"
+        ]
+        inference_gpu_allocated = inference_gpu_memory[
+            "peak_gpu_allocated_gb"
+        ]
+        training_gpu_reserved = training_gpu_memory[
+            "peak_gpu_reserved_gb"
+        ]
+        inference_gpu_reserved = inference_gpu_memory[
+            "peak_gpu_reserved_gb"
+        ]
+
+        allocated_candidates = [
+            value for value in (
+                training_gpu_allocated,
+                inference_gpu_allocated,
+            ) if value is not None
+        ]
+        reserved_candidates = [
+            value for value in (
+                training_gpu_reserved,
+                inference_gpu_reserved,
+            ) if value is not None
+        ]
+
+        resource_record: Dict[str, object] = {
+            "dataset": project_config.DATASET_NAME,
+            "method": project_config.METHOD_NAME,
+            "trait": trait,
+            "repeat": int(repeat),
+            "cv_split_seed": int(cv_split_seed),
+            "fold": int(fold),
+            "selection_seed": int(selection_seed),
+            "refit_seed": int(refit_seed),
+            "selected_epoch": int(selected_epoch),
+            "selection_stop_epoch": int(selection_stop_epoch),
+            "best_inner_validation_mae": float(best_inner_validation_mae),
+            **parameter_report,
+            "flops_per_sample": flops_report["flops_per_sample"],
+            "gflops_per_sample": flops_report["gflops_per_sample"],
+            "flops_counting_convention": flops_report[
+                "counting_convention"
+            ],
+            "flops_component_breakdown_json": json.dumps(
+                flops_report["component_flops"],
+                sort_keys=True,
+            ),
+            "flops_excluded_components_json": json.dumps(
+                flops_report["excluded_components"],
+            ),
+            "inner_selection_training_time_seconds": float(
+                inner_selection_seconds
+            ),
+            "outer_refit_training_time_seconds": float(
+                outer_refit_training_seconds
+            ),
+            "inner_reference_graph_build_time_seconds": float(
+                inner_graph_build_seconds
+            ),
+            "outer_reference_graph_build_time_seconds": float(
+                outer_graph_build_seconds
+            ),
+            "total_training_time_per_outer_fold_seconds": float(
+                total_training_seconds
+            ),
+            "outer_fold_wall_time_seconds": float(
+                outer_fold_wall_seconds
+            ),
+            **inference_latency,
+            "peak_gpu_allocated_training_gb": training_gpu_allocated,
+            "peak_gpu_reserved_training_gb": training_gpu_reserved,
+            "peak_gpu_allocated_inference_gb": inference_gpu_allocated,
+            "peak_gpu_reserved_inference_gb": inference_gpu_reserved,
+            "peak_gpu_allocated_fold_gb": (
+                max(allocated_candidates) if allocated_candidates else None
+            ),
+            "peak_gpu_reserved_fold_gb": (
+                max(reserved_candidates) if reserved_candidates else None
+            ),
+            "peak_process_rss_gb": float(peak_process_rss_gb),
+            "device": str(device),
+            "outer_test_prediction_file": prediction_path.name,
+            "outer_test_metrics_calculated_in_train_py": False,
+        }
+
+        fold_record: Dict[str, object] = {
+            "dataset": project_config.DATASET_NAME,
+            "method": project_config.METHOD_NAME,
+            "trait": trait,
+            "repeat": int(repeat),
+            "cv_split_seed": int(cv_split_seed),
+            "fold": int(fold),
+            "n_inner_train": int(len(fold_data.inner_train_indices)),
+            "n_inner_validation": int(
+                len(fold_data.inner_validation_indices)
+            ),
+            "n_outer_train": int(len(fold_data.outer_train_indices)),
+            "n_outer_test": int(len(fold_data.outer_test_indices)),
+            "selection_seed": int(selection_seed),
+            "refit_seed": int(refit_seed),
+            "selected_epoch": int(selected_epoch),
+            "selection_stop_epoch": int(selection_stop_epoch),
+            "best_inner_validation_mae": float(best_inner_validation_mae),
+            "selection_history_file": selection_history_path.name,
+            "refit_history_file": refit_history_path.name,
+            "outer_test_prediction_file": prediction_path.name,
+            "predictive_test_metrics_deferred_to_evaluate_py": True,
+            "status": "completed",
+        }
+
+        append_csv(
+            directories["computational_efficiency"] / "fold_resources.csv",
+            resource_record,
+        )
+        append_csv(
+            directories["fold_records"] / "fold_training_records.csv",
+            fold_record,
+        )
+
+        del refit_model
+        del fold_data
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        logger.info(
+            "DONE | trait=%s repeat=%d seed=%d fold=%d | best_epoch=%d "
+            "val_MAE=%.6f | training=%.2fs | latency=%.4fms/sample | "
+            "peak_RSS=%.3fGB",
+            trait, repeat, cv_split_seed, fold,
+            selected_epoch, best_inner_validation_mae,
+            total_training_seconds,
+            inference_latency["model_forward_batch1_mean_ms_per_sample"],
+            peak_process_rss_gb,
+        )
+
+        return fold_record, resource_record
+
+    finally:
+        rss_monitor.stop()
+
+
+# =============================================================================
+# 8. RUN MANIFEST AND MAIN
+# =============================================================================
+
+def build_run_manifest(
+    device: torch.device,
+    data_summary: Dict[str, object],
+    selected_traits: Sequence[str],
+    planned_folds: int,
+) -> Dict[str, object]:
+    """Create a reproducibility manifest before any model training begins."""
+    return {
+        "project": "DVAGraph-GP",
+        "dataset": project_config.DATASET_NAME,
+        "method": project_config.METHOD_NAME,
+        "run_name": project_config.RUN_NAME,
+        "protocol_version": project_config.PROTOCOL_VERSION,
+        "benchmark_schema_version": project_config.BENCHMARK_SCHEMA_VERSION,
+        "status": "running",
+        "created_at_local": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "data_summary": data_summary,
+        "traits_requested": list(selected_traits),
+        "planned_outer_folds": int(planned_folds),
+        "completed_outer_folds": 0,
+        "outer_cv_seeds": list(project_config.CV_SEEDS),
+        "outer_repetitions": int(project_config.N_REPEATS),
+        "outer_folds_per_repetition": int(project_config.N_FOLDS),
+        "inner_validation_fraction": float(
+            project_config.INNER_VALIDATION_FRACTION
+        ),
+        "optimizer": project_config.OPTIMIZER_NAME,
+        "learning_rate": float(project_config.LEARNING_RATE),
+        "weight_decay": float(project_config.WEIGHT_DECAY),
+        "batch_size": int(project_config.BATCH_SIZE),
+        "maximum_epochs": int(project_config.MAX_EPOCHS),
+        "gradient_clip_norm": float(project_config.GRAD_CLIP_NORM),
+        "lambda_prediction": float(project_config.LAMBDA_PRED),
+        "lambda_reconstruction": float(project_config.LAMBDA_RECON),
+        "lambda_kl": float(project_config.LAMBDA_KL),
+        "early_stopping_metric": project_config.EARLY_STOPPING_METRIC,
+        "early_stopping_patience": int(
+            project_config.EARLY_STOPPING_PATIENCE
+        ),
+        "minimum_epochs_before_stopping": int(
+            project_config.MIN_EPOCHS_BEFORE_STOPPING
+        ),
+        "early_stopping_min_delta": float(
+            project_config.EARLY_STOPPING_MIN_DELTA
+        ),
+        "epoch_selection_tie_break": (
+            project_config.EPOCH_SELECTION_TIE_BREAK
+        ),
+        "outer_refit": (
+            "fresh initialization on complete outer-training partition "
+            "for the selected inner-validation epoch count"
+        ),
+        "selection_seed_rule": (
+            "cv_split_seed * 10000 + fold * 101 + 17"
+        ),
+        "refit_seed_rule": (
+            "cv_split_seed * 10000 + fold * 101 + 37"
+        ),
+        "predictive_metrics": {
+            "names": ["PCC", "R2", "MSE", "MAE"],
+            "calculated_in_train_py": False,
+            "calculated_in": "evaluate.py",
+            "aggregation": "mean and standard deviation across 30 outer-test folds per trait",
+        },
+        "computational_measurements": [
+            "trainable parameter count",
+            "inference-active parameter count",
+            "analytical forward-pass FLOPs per sample",
+            "inner-selection training time",
+            "outer-refit training time",
+            "training time per outer fold",
+            "batch-1 model-forward inference latency",
+            "batch-1 end-to-end inference latency",
+            "peak GPU allocated/reserved memory during training and inference",
+            "peak process RSS as system-RAM consumption",
+        ],
+        "hardware": hardware_metadata(device),
+        "data_preprocessing": "none; source-prepared inputs used as supplied",
+        "splits_regenerated": False,
+        "training_graph_source": project_config.GRAPH_TRAINING_LATENT_SOURCE,
+        "validation_graph_reference_source": (
+            project_config.GRAPH_VALIDATION_REFERENCE_SOURCE
+        ),
+        "outer_test_graph_reference_source": (
+            project_config.GRAPH_OUTER_TEST_REFERENCE_SOURCE
+        ),
+        "validation_or_test_samples_used_to_build_graph": (
+            project_config.GRAPH_USE_VALIDATION_OR_TEST_SAMPLES_TO_BUILD_GRAPH
+        ),
+        "outer_test_used_for_model_selection": False,
+        "outer_test_metrics_calculated_in_train_py": False,
+    }
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Train DVAGraph-GP with locked Wheat2000 nested cross-validation, "
+            "fresh outer-training refits and saved outer-test predictions."
+        )
     )
-    return all_results
+    parser.add_argument(
+        "--traits",
+        nargs="+",
+        choices=list(project_config.TRAITS_TO_RUN),
+        default=list(project_config.TRAITS_TO_RUN),
+        help="Traits to run. Default: all six Wheat2000 traits.",
+    )
+    parser.add_argument(
+        "--max-folds",
+        type=int,
+        default=None,
+        help=(
+            "Optional cap on total outer folds, useful only for pipeline "
+            "testing. Do not use a limited run as the final benchmark."
+        ),
+    )
+    parser.add_argument(
+        "--device",
+        choices=("auto", "cpu", "cuda"),
+        default=project_config.DEVICE_PREFERENCE,
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=project_config.OUTPUT_ROOT,
+        help="Optional output directory override.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate/load data and protocol, then exit without training.",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+
+    if args.max_folds is not None and int(args.max_folds) < 1:
+        raise ValueError("--max-folds must be a positive integer.")
+
+    selected_traits = [str(trait).upper() for trait in args.traits]
+    if len(set(selected_traits)) != len(selected_traits):
+        raise ValueError("The --traits list contains duplicate trait names.")
+
+    device = resolve_device(args.device)
+
+    if project_config.REQUIRE_PSUTIL_FOR_FINAL_BENCHMARK:
+        try:
+            import psutil  # noqa: F401
+        except ImportError as exc:
+            raise RuntimeError(
+                "The final resource benchmark requires psutil. "
+                "Install it using: pip install psutil"
+            ) from exc
+
+    print("=" * 84)
+    print("DVAGraph-GP | Step 05 — Training and outer-test prediction export")
+    print("=" * 84)
+    print("Device:", device)
+    print("Traits:", ", ".join(selected_traits))
+    print("Outer protocol: 3 repetitions x 10 folds")
+    print("Outer seeds:", project_config.CV_SEEDS)
+    print("Epoch selection: minimum inner-validation MAE")
+    print("Outer-test predictive metrics: deferred to evaluate.py")
+    print("-" * 84)
+
+    # This call validates the original source-data hashes, protocol manifest,
+    # all audits, phenotype alignment, and locked split fingerprints.
+    data = Wheat2000DataModule().load()
+    data_summary = data.summary()
+
+    print(json.dumps(data_summary, indent=2))
+    if args.dry_run:
+        print("DRY RUN PASS: data and locked protocol are valid. No model trained.")
+        return 0
+
+    planned_folds = (
+        len(selected_traits)
+        * project_config.N_REPEATS
+        * project_config.N_FOLDS
+    )
+    if args.max_folds is not None:
+        planned_folds = min(planned_folds, int(args.max_folds))
+
+    output_root = Path(args.output_dir).expanduser().resolve()
+    directories = prepare_output_directories(output_root)
+    logger = make_logger(directories["logs"] / "train.log")
+
+    manifest = build_run_manifest(
+        device=device,
+        data_summary=data_summary,
+        selected_traits=selected_traits,
+        planned_folds=planned_folds,
+    )
+    manifest["output_root_name"] = output_root.name
+    manifest_path = output_root / "run_manifest.json"
+    write_json(manifest_path, manifest)
+
+    completed = 0
+    failed = False
+
+    try:
+        for trait in selected_traits:
+            for repeat, cv_seed in enumerate(
+                project_config.CV_SEEDS,
+                start=1,
+            ):
+                for fold in range(1, project_config.N_FOLDS + 1):
+                    if (
+                        args.max_folds is not None
+                        and completed >= int(args.max_folds)
+                    ):
+                        break
+
+                    run_one_outer_fold(
+                        data=data,
+                        trait=trait,
+                        repeat=repeat,
+                        cv_split_seed=int(cv_seed),
+                        fold=fold,
+                        device=device,
+                        directories=directories,
+                        logger=logger,
+                    )
+
+                    completed += 1
+                    manifest["completed_outer_folds"] = int(completed)
+                    write_json(manifest_path, manifest)
+
+                if (
+                    args.max_folds is not None
+                    and completed >= int(args.max_folds)
+                ):
+                    break
+
+        manifest["status"] = (
+            "completed"
+            if completed == planned_folds
+            else "completed_partial_run"
+        )
+        manifest["completed_at_local"] = time.strftime(
+            "%Y-%m-%dT%H:%M:%S%z"
+        )
+        manifest["completed_outer_folds"] = int(completed)
+        write_json(manifest_path, manifest)
+
+    except Exception as exc:
+        failed = True
+        manifest["status"] = "failed"
+        manifest["failed_after_completed_outer_folds"] = int(completed)
+        manifest["error_type"] = type(exc).__name__
+        manifest["error_message"] = str(exc)
+        write_json(manifest_path, manifest)
+        logger.exception("Training stopped after %d completed folds.", completed)
+        raise
+
+    finally:
+        del data
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    if not failed:
+        logger.info(
+            "RUN FINISHED | status=%s | completed folds=%d",
+            manifest["status"],
+            completed,
+        )
+
+    print("-" * 84)
+    print("Training status:", manifest["status"])
+    print("Completed outer folds:", completed)
+    print("Saved outer-test predictions:", directories["predictions"])
+    print("Saved computational measurements:",
+          directories["computational_efficiency"] / "fold_resources.csv")
+    print("Final predictive metrics will be calculated by evaluate.py.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 
 
 __all__ = [
-    "FoldSpecLike",
-    "TrainingSettings",
-    "InnerSelectionResult",
-    "OuterRefitResult",
-    "FoldTrainingResult",
-    "validate_training_settings",
-    "validate_model_contract",
-    "set_global_seed",
-    "make_data_loader",
-    "make_optimizer",
+    "seed_everything",
+    "resolve_device",
+    "derived_fold_seeds",
+    "make_loader",
     "train_one_epoch",
-    "freeze_training_partition_graph",
-    "predict_partition",
-    "calculate_original_scale_errors",
-    "validate_one_fold_spec",
-    "validate_fold_collection",
-    "derive_stage_seeds",
-    "select_epoch_on_locked_inner_validation",
-    "refit_on_outer_train_and_predict",
-    "run_one_fold",
-    "run_cross_validation",
+    "predict_array",
+    "validation_mae",
+    "select_epoch_on_inner_validation",
+    "refit_on_outer_training",
+    "count_inference_active_parameters",
+    "estimate_prediction_flops_per_sample",
+    "PeakRSSMonitor",
+    "benchmark_batch1_inference",
+    "model_parameter_report",
 ]
