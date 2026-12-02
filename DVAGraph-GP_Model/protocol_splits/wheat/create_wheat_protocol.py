@@ -1,4 +1,5 @@
 
+
 from __future__ import annotations
 
 import argparse
@@ -22,8 +23,8 @@ from sklearn.model_selection import KFold
 DATASET_NAME = "Wheat2000"
 
 # Generic paths requested for the public GitHub version.
-GENOTYPE_PATH = Path(r"youroath\genotype_markers.csv")
-PHENOTYPE_DIR = Path(r"youroath\data")
+GENOTYPE_PATH = Path(r"yourpath\genotype_markers.csv")
+PHENOTYPE_DIR = Path(r"yourpath\data")
 RESULTS_ROOT = Path(r"youroath\Results")
 FINAL_PROTOCOL_DIR = Path(r"E:\youroath\protocol_splits\wheat")
 
