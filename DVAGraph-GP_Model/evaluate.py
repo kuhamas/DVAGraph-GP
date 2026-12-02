@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import argparse
@@ -8,6 +9,12 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import pandas as pd
+from scipy.stats import pearsonr
+from sklearn.metrics import (
+    mean_absolute_error,
+    mean_squared_error,
+    r2_score,
+)
 
 import config as project_config
 
@@ -73,65 +80,60 @@ def calculate_metrics(
     standard_deviation_epsilon: Optional[float] = None,
 ) -> Dict[str, float]:
     """
-    Calculate PCC, coefficient of determination (R2), MSE and MAE.
+    Calculate the four primary metrics using the original DVAGraph-GP runner's
+    metric definitions and library implementations.
 
-    Calculations use float64 for numerical stability. R2 is calculated
-    independently within the supplied outer-test fold:
+    - PCC: scipy.stats.pearsonr, undefined for fewer than 3 pairs or
+      effectively constant observed/predicted values.
+    - R2: sklearn.metrics.r2_score with its default force_finite behavior.
+    - MSE: sklearn.metrics.mean_squared_error.
+    - MAE: sklearn.metrics.mean_absolute_error.
 
-        R2 = 1 - sum((y_true - y_pred)^2) / sum((y_true - mean(y_true))^2)
-
-    If y_true is constant (or numerically constant according to epsilon),
-    PCC and R2 are undefined and are returned as NaN. If either vector is
-    constant, PCC is undefined. MSE and MAE remain defined.
-
-    Negative R2 values are retained; they are not clipped to zero.
+    Metrics are calculated independently within one outer-test fold.
+    Negative R2 values are retained.
     """
     observed = np.asarray(y_true, dtype=np.float64).reshape(-1)
     predicted = np.asarray(y_pred, dtype=np.float64).reshape(-1)
 
-    if observed.size != predicted.size:
+    if observed.shape != predicted.shape:
         raise ValueError(
-            "y_true and y_pred have different lengths: {0} and {1}."
-            .format(observed.size, predicted.size)
+            "Metric input shape mismatch: {0} vs {1}.".format(
+                observed.shape, predicted.shape
+            )
         )
-    if observed.size < 2:
-        raise ValueError("At least two test observations are required.")
+    if observed.size == 0:
+        raise ValueError("Cannot calculate metrics for an empty test partition.")
     if not np.isfinite(observed).all():
         raise ValueError("y_true contains NaN or infinite values.")
     if not np.isfinite(predicted).all():
         raise ValueError("y_pred contains NaN or infinite values.")
 
-    if standard_deviation_epsilon is None:
-        standard_deviation_epsilon = float(
-            project_config.PREDICTION_STD_EPS
-        )
-    epsilon = float(standard_deviation_epsilon)
+    epsilon = (
+        1e-12
+        if standard_deviation_epsilon is None
+        else float(standard_deviation_epsilon)
+    )
 
-    residual = observed - predicted
-    mse = float(np.mean(np.square(residual), dtype=np.float64))
-    mae = float(np.mean(np.abs(residual), dtype=np.float64))
-
-    observed_std = float(np.std(observed, ddof=0))
-    predicted_std = float(np.std(predicted, ddof=0))
-
-    if observed_std <= epsilon or predicted_std <= epsilon:
+    # Match the original runner: PCC requires at least three pairs.
+    if (
+        observed.size < 3
+        or np.std(observed) < epsilon
+        or np.std(predicted) < epsilon
+    ):
         pcc = float("nan")
     else:
-        pcc = float(np.corrcoef(observed, predicted)[0, 1])
-        if not math.isfinite(pcc):
-            pcc = float("nan")
+        pcc = float(pearsonr(observed, predicted)[0])
 
-    total_sum_squares = float(
-        np.sum(np.square(observed - np.mean(observed)), dtype=np.float64)
-    )
-    residual_sum_squares = float(
-        np.sum(np.square(residual), dtype=np.float64)
-    )
-
-    if total_sum_squares <= epsilon * epsilon:
+    # Match the original runner's sklearn behavior for partitions with <2 rows.
+    if observed.size < 2:
         r2 = float("nan")
+        mse = float("nan")
+        mae = float("nan")
     else:
-        r2 = float(1.0 - residual_sum_squares / total_sum_squares)
+        mse = float(mean_squared_error(observed, predicted))
+        mae = float(mean_absolute_error(observed, predicted))
+        # Keep sklearn's default force_finite handling for constant y_true.
+        r2 = float(r2_score(observed, predicted))
 
     return {
         "PCC": pcc,
