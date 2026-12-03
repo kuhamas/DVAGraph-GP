@@ -1,0 +1,618 @@
+# ============================================================
+# STEP 10 — PREPARE 2,085 NEWLY RECOVERED SEQUENCES
+#            + EXACT MOESM6 SEQUENCE AUDIT
+# ============================================================
+
+library(data.table)
+library(readxl)
+
+cat("\n========================================\n")
+cat("STEP 10 — NEW CONSENSUS-MAP SEQUENCES\n")
+cat("========================================\n")
+
+
+# ============================================================
+# 1. PROJECT PATHS
+#
+# Replace "yourpath" with the local project directory.
+# Keep the directory structure consistent with the README.
+# ============================================================
+
+PROJECT_ROOT <- "yourpath"
+
+REFERENCE_DIR <- file.path(
+  PROJECT_ROOT,
+  "reference"
+)
+
+STEP9_CANDIDATES_FILE <- file.path(
+  REFERENCE_DIR,
+  "STEP9_NEW_MAP_SEQUENCE_CANDIDATES.csv"
+)
+
+MOESM6_FILE <- file.path(
+  PROJECT_ROOT,
+  "41467_2020_18404_MOESM6_ESM.xlsx"
+)
+
+if (!dir.exists(REFERENCE_DIR)) {
+  stop(
+    "Reference directory not found: ",
+    REFERENCE_DIR
+  )
+}
+
+if (!file.exists(STEP9_CANDIDATES_FILE)) {
+  stop(
+    "Step 9 sequence-candidate file not found: ",
+    STEP9_CANDIDATES_FILE
+  )
+}
+
+if (!file.exists(MOESM6_FILE)) {
+  stop(
+    "MOESM6 workbook not found: ",
+    MOESM6_FILE
+  )
+}
+
+
+# ============================================================
+# 2. LOAD STEP 9 SEQUENCE-RECOVERY CANDIDATES
+# ============================================================
+
+new_map_sequence_candidates <- fread(
+  STEP9_CANDIDATES_FILE,
+  showProgress = TRUE
+)
+
+required_candidate_cols <- c(
+  "MarkerID",
+  "safe_single_clone_id",
+  "has_exact_MOESM6",
+  "has_raw_DArTseq",
+  "map_chr_norm",
+  "map_position_cM",
+  "map_sequence",
+  "map_sequence_valid"
+)
+
+missing_candidate_cols <- setdiff(
+  required_candidate_cols,
+  names(new_map_sequence_candidates)
+)
+
+if (length(missing_candidate_cols) > 0) {
+  stop(
+    "Required columns missing from Step 9 candidate file: ",
+    paste(missing_candidate_cols, collapse = ", ")
+  )
+}
+
+
+# ============================================================
+# 3. LOAD AND PREPARE MOESM6 SEQUENCE RESOURCE
+#
+# Reconstruct the MOESM6 lookup used in the original workflow.
+# Sequence occurrences are counted across the complete
+# Hexaploid sheet, not only across model-marker matches.
+# ============================================================
+
+moesm6_raw <- as.data.table(
+  read_excel(
+    MOESM6_FILE,
+    sheet = "Hexaploid"
+  )
+)
+
+required_moesm6_cols <- c(
+  "Marker ID",
+  "Sequence",
+  "Chromossome",
+  "Position",
+  "Annotation",
+  "variants_impact",
+  "#GeneName",
+  "GeneId",
+  "BioType"
+)
+
+missing_moesm6_cols <- setdiff(
+  required_moesm6_cols,
+  names(moesm6_raw)
+)
+
+if (length(missing_moesm6_cols) > 0) {
+  stop(
+    "Required columns missing from MOESM6 Hexaploid sheet: ",
+    paste(missing_moesm6_cols, collapse = ", ")
+  )
+}
+
+moesm6_small <- moesm6_raw[
+  ,
+  .(
+    MarkerID = trimws(as.character(`Marker ID`)),
+
+    MOESM6_Sequence = toupper(
+      gsub(
+        "\\s+",
+        "",
+        as.character(Sequence)
+      )
+    ),
+
+    MOESM6_Chr_original =
+      as.character(Chromossome),
+
+    MOESM6_Position_original =
+      suppressWarnings(as.numeric(Position)),
+
+    MOESM6_Annotation =
+      as.character(Annotation),
+
+    MOESM6_VariantImpact =
+      as.character(variants_impact),
+
+    MOESM6_GeneName =
+      as.character(`#GeneName`),
+
+    MOESM6_GeneId =
+      as.character(GeneId),
+
+    MOESM6_BioType =
+      as.character(BioType)
+  )
+]
+
+
+# ============================================================
+# 4. TAKE ONLY THE GENUINELY NEW MAPPING GROUP
+#
+# Conditions:
+# - safe single-clone model marker (selected in Step 9)
+# - no raw DArTseq sequence
+# - usable DArT consensus-map sequence
+# - no exact MOESM6 full-ID mapping
+# ============================================================
+
+new_targets <- copy(
+  new_map_sequence_candidates[
+    has_exact_MOESM6 == FALSE
+  ]
+)
+
+cat(
+  "New targets entering Step 10:",
+  nrow(new_targets),
+  "\n"
+)
+
+if (anyDuplicated(new_targets$MarkerID)) {
+  stop(
+    "Duplicate MarkerID values detected in Step 9 sequence candidates."
+  )
+}
+
+
+# ============================================================
+# 5. CLEAN CONSENSUS-MAP SEQUENCE
+# ============================================================
+
+new_targets[
+  ,
+  query_sequence := toupper(
+    gsub(
+      "\\s+",
+      "",
+      as.character(map_sequence)
+    )
+  )
+]
+
+new_targets[
+  ,
+  sequence_length :=
+    nchar(query_sequence)
+]
+
+new_targets[
+  ,
+  valid_DNA :=
+    !is.na(query_sequence) &
+    query_sequence != "" &
+    grepl(
+      "^[ACGTN]+$",
+      query_sequence
+    )
+]
+
+
+# ============================================================
+# 6. PARSE MODEL SNP POSITION FROM MarkerID
+#
+# Example:
+# 1000432|F|0--26:G>C
+#
+# SNP position = 26 zero-based
+# query position = 27 one-based
+# ============================================================
+
+new_targets[
+  ,
+  snp_parse_ok :=
+    grepl(
+      "--[0-9]+:",
+      MarkerID
+    )
+]
+
+new_targets[
+  ,
+  Model_SnpPosition0 := fifelse(
+    snp_parse_ok,
+    as.integer(
+      sub(
+        ".*--([0-9]+):.*",
+        "\\1",
+        MarkerID
+      )
+    ),
+    NA_integer_
+  )
+]
+
+new_targets[
+  ,
+  Model_SnpPosition1 :=
+    Model_SnpPosition0 + 1L
+]
+
+
+# ============================================================
+# 7. CHECK WHETHER SNP FALLS INSIDE THE RECOVERED TAG
+# ============================================================
+
+new_targets[
+  ,
+  snp_inside_sequence :=
+    !is.na(Model_SnpPosition1) &
+    Model_SnpPosition1 >= 1 &
+    Model_SnpPosition1 <= sequence_length
+]
+
+
+cat("\n========================================\n")
+cat("SEQUENCE / SNP PREFLIGHT\n")
+cat("========================================\n")
+
+cat(
+  "Valid DNA sequences:",
+  sum(new_targets$valid_DNA),
+  "/",
+  nrow(new_targets),
+  "\n"
+)
+
+cat(
+  "SNP positions successfully parsed:",
+  sum(new_targets$snp_parse_ok),
+  "/",
+  nrow(new_targets),
+  "\n"
+)
+
+cat(
+  "SNP positions inside recovered sequence:",
+  sum(new_targets$snp_inside_sequence),
+  "/",
+  nrow(new_targets),
+  "\n"
+)
+
+cat("\nSequence-length distribution:\n")
+
+print(
+  table(
+    new_targets$sequence_length,
+    useNA = "ifany"
+  )
+)
+
+
+# ============================================================
+# 8. PREPARE MOESM6 SEQUENCE LOOKUP
+# ============================================================
+
+moesm6_seq_10 <- copy(moesm6_small)
+
+moesm6_seq_10[
+  ,
+  MOESM6_Sequence :=
+    toupper(
+      gsub(
+        "\\s+",
+        "",
+        as.character(MOESM6_Sequence)
+      )
+    )
+]
+
+moesm6_seq_10 <- moesm6_seq_10[
+  !is.na(MOESM6_Sequence) &
+    MOESM6_Sequence != ""
+]
+
+
+# ============================================================
+# 9. COUNT OCCURRENCE OF EACH SEQUENCE IN MOESM6
+# ============================================================
+
+moesm6_sequence_counts <- moesm6_seq_10[
+  ,
+  .N,
+  by = MOESM6_Sequence
+]
+
+setnames(
+  moesm6_sequence_counts,
+  "N",
+  "MOESM6_sequence_occurrences"
+)
+
+
+# ============================================================
+# 10. EXACT SEQUENCE SEARCH AGAINST MOESM6
+# ============================================================
+
+new_targets <- merge(
+  new_targets,
+  moesm6_sequence_counts,
+  by.x = "query_sequence",
+  by.y = "MOESM6_Sequence",
+  all.x = TRUE,
+  sort = FALSE
+)
+
+new_targets[
+  is.na(MOESM6_sequence_occurrences),
+  MOESM6_sequence_occurrences := 0L
+]
+
+new_targets[
+  ,
+  preBLAST_MOESM6_sequence_class :=
+    fifelse(
+      MOESM6_sequence_occurrences == 1,
+      "UNIQUE_MOESM6_SEQUENCE",
+
+      fifelse(
+        MOESM6_sequence_occurrences > 1,
+        "AMBIGUOUS_MOESM6_SEQUENCE",
+        "NO_EXACT_MOESM6_SEQUENCE"
+      )
+    )
+]
+
+
+# ============================================================
+# 11. SUMMARY OF EXACT MOESM6 SEQUENCE RECOVERY
+# ============================================================
+
+cat("\n========================================\n")
+cat("MOESM6 SEQUENCE SEARCH\n")
+cat("========================================\n")
+
+print(
+  table(
+    new_targets$preBLAST_MOESM6_sequence_class,
+    useNA = "ifany"
+  )
+)
+
+cat(
+  "\nCheck total:",
+  nrow(new_targets),
+  "\n"
+)
+
+
+# ============================================================
+# 12. ATTACH ANNOTATION FOR UNIQUE MOESM6 SEQUENCE MATCHES
+# ============================================================
+
+unique_seq_targets <- new_targets[
+  MOESM6_sequence_occurrences == 1
+]
+
+unique_seq_lookup <- moesm6_seq_10[
+  MOESM6_Sequence %in%
+    unique_seq_targets$query_sequence
+]
+
+unique_seq_anchor <- merge(
+  unique_seq_targets,
+  unique_seq_lookup,
+  by.x = "query_sequence",
+  by.y = "MOESM6_Sequence",
+  all.x = TRUE,
+  sort = FALSE,
+  suffixes = c("", "_ANCHOR")
+)
+
+cat(
+  "\nUnique MOESM6 sequence anchors:",
+  nrow(unique_seq_anchor),
+  "\n"
+)
+
+
+# ============================================================
+# 13. SELECT VALID BLAST QUERIES
+# ============================================================
+
+blast2_targets <- new_targets[
+  valid_DNA == TRUE &
+    snp_parse_ok == TRUE &
+    snp_inside_sequence == TRUE
+]
+
+
+# ============================================================
+# 14. SAFE QUERY IDs
+# ============================================================
+
+blast2_targets[
+  ,
+  QueryID := sprintf(
+    "NEW%04d",
+    seq_len(.N)
+  )
+]
+
+
+cat("\n========================================\n")
+cat("SECOND BLAST BATCH\n")
+cat("========================================\n")
+
+cat(
+  "Markers ready for RefSeq BLAST:",
+  nrow(blast2_targets),
+  "\n"
+)
+
+
+# ============================================================
+# 15. CREATE FASTA
+# ============================================================
+
+blast2_fasta <- file.path(
+  REFERENCE_DIR,
+  "STEP10_NEW_SEQUENCE_MARKERS_FOR_BLAST.fa"
+)
+
+fasta_lines <- unlist(
+  lapply(
+    seq_len(nrow(blast2_targets)),
+    function(i) {
+      c(
+        paste0(
+          ">",
+          blast2_targets$QueryID[i]
+        ),
+        blast2_targets$query_sequence[i]
+      )
+    }
+  )
+)
+
+writeLines(
+  fasta_lines,
+  blast2_fasta
+)
+
+
+# ============================================================
+# 16. CREATE MANIFEST
+# ============================================================
+
+blast2_manifest <- blast2_targets[
+  ,
+  .(
+    QueryID,
+    MarkerID,
+
+    safe_single_clone_id,
+
+    Model_SnpPosition0,
+    Model_SnpPosition1,
+
+    sequence_length,
+
+    DArT_map_chr = map_chr_norm,
+    DArT_position_cM = map_position_cM,
+
+    preBLAST_MOESM6_sequence_class,
+    MOESM6_sequence_occurrences
+  )
+]
+
+manifest_file <- file.path(
+  REFERENCE_DIR,
+  "STEP10_NEW_SEQUENCE_BLAST_MANIFEST.csv"
+)
+
+fwrite(
+  blast2_manifest,
+  manifest_file
+)
+
+
+# ============================================================
+# 17. SAVE FULL AUDITS
+# ============================================================
+
+fwrite(
+  new_targets,
+  file.path(
+    REFERENCE_DIR,
+    "STEP10_2085_NEW_SEQUENCE_TARGETS_AUDIT.csv"
+  )
+)
+
+fwrite(
+  unique_seq_anchor,
+  file.path(
+    REFERENCE_DIR,
+    "STEP10_UNIQUE_MOESM6_SEQUENCE_ANCHORS.csv"
+  )
+)
+
+
+# ============================================================
+# 18. FINAL SUMMARY
+# ============================================================
+
+cat("\n========================================\n")
+cat("STEP 10 FINAL SUMMARY\n")
+cat("========================================\n")
+
+cat(
+  "Starting new targets:",
+  nrow(new_targets),
+  "\n"
+)
+
+cat(
+  "Ready for BLAST:",
+  nrow(blast2_targets),
+  "\n"
+)
+
+cat(
+  "Unique MOESM6 sequence anchors:",
+  nrow(unique_seq_anchor),
+  "\n"
+)
+
+cat("\nFASTA:\n")
+cat(blast2_fasta, "\n")
+
+cat("\nManifest:\n")
+cat(manifest_file, "\n")
+
+cat(
+  "\nFASTA exists:",
+  file.exists(blast2_fasta),
+  "\n"
+)
+
+cat(
+  "Manifest exists:",
+  file.exists(manifest_file),
+  "\n"
+)
+
+cat("\n========================================\n")
+cat("STEP 10 FINISHED\n")
+cat("========================================\n")
