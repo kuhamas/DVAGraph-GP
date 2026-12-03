@@ -2,10 +2,6 @@
 
 library(data.table)
 
-cat("\n========================================\n")
-cat("STEP 6C — PREPARE BLAST QUERY\n")
-cat("========================================\n")
-
 
 # ============================================================
 # 1. TAKE ALL 503 MARKERS WITH RAW SEQUENCE
@@ -98,7 +94,7 @@ reference_dir <- file.path(
 
 query_fasta <- file.path(
   reference_dir,
-  "STEP6C_503_markers_for_BLAST.fa"
+  "STEP2_503_markers_for_BLAST.fa"
 )
 
 fasta_lines <- unlist(
@@ -166,7 +162,7 @@ blast_manifest[
 
 manifest_file <- file.path(
   reference_dir,
-  "STEP6C_503_markers_BLAST_manifest.csv"
+  "STEP3_503_markers_BLAST_manifest.csv"
 )
 
 fwrite(
@@ -213,7 +209,5 @@ cat(
   "\n"
 )
 
-cat("\n========================================\n")
-cat("STEP 6C FINISHED\n")
-cat("========================================\n")
+
 
