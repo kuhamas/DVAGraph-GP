@@ -4,9 +4,7 @@
 
 library(data.table)
 
-cat("\n========================================\n")
-cat("STEP 6B — EXACT SEQUENCE RECOVERY\n")
-cat("========================================\n")
+
 
 
 # ============================================================
@@ -231,12 +229,10 @@ fwrite(
   no_sequence_match,
   file.path(
     reference_dir,
-    "STEP6B_NO_EXACT_MOESM6_SEQUENCE_MATCH.csv"
+    "STEP2_NO_EXACT_MOESM6_SEQUENCE_MATCH.csv"
   )
 )
 
 
-cat("\n========================================\n")
-cat("STEP 6B FINISHED\n")
-cat("========================================\n")s
+
 
