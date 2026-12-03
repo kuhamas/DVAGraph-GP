@@ -213,7 +213,7 @@ fwrite(
   unique_recovered,
   file.path(
     reference_dir,
-    "STEP6B_UNIQUE_MOESM6_SEQUENCE_RECOVERIES.csv"
+    "STEP2_UNIQUE_MOESM6_SEQUENCE_RECOVERIES.csv"
   )
 )
 
@@ -221,7 +221,7 @@ fwrite(
   ambiguous_targets,
   file.path(
     reference_dir,
-    "STEP6B_AMBIGUOUS_MOESM6_SEQUENCE.csv"
+    "STEP2_AMBIGUOUS_MOESM6_SEQUENCE.csv"
   )
 )
 
