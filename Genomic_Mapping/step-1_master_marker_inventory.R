@@ -28,9 +28,7 @@ moesm6_file <- file.path(
 )
 
 
-cat("\n========================================\n")
-cat("STEP 6A — MASTER MARKER INVENTORY\n")
-cat("========================================\n")
+
 
 cat("Model file exists :", file.exists(model_file), "\n")
 cat("DArTseq file exists:", file.exists(dart_file), "\n")
@@ -416,7 +414,5 @@ cat("\nMarkers needing further mapping saved:\n")
 cat(needs_mapping_file, "\n")
 
 
-cat("\n========================================\n")
-cat("STEP 6A FINISHED\n")
-cat("========================================\n")
+
 
